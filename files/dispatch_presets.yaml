@@ -1,0 +1,223 @@
+rclone:
+  label: Rclone VFS
+  dispatcher_type: rclone
+  method: POST
+  url_template: ""
+  headers_template: |
+    {
+      "Content-Type": "application/json"
+    }
+  params_template: ""
+  body_type: json
+  body_template: |
+    {
+      "fs": "gds:"
+    }
+  rate_limit_count: 2
+  rate_limit_period: 1
+  timeout: 60
+  buffer:
+    strategy: debounce
+    interval: 30
+  path_rules:
+    - from: "/ROOT/GDRIVE"
+      to: "/GDRIVE"
+
+webhook:
+  label: 웹훅
+  dispatcher_type: http
+  method: POST
+  url_template: http://localhost:8080/api/webhook
+  headers_template: |
+    {
+      "Content-Type": "application/json"
+    }
+  params_template: ""
+  body_type: json
+  body_template: |
+    {
+      "mode": "{{ mode }}",
+      "scan_mode": "{{ scan_mode }}",
+      "gds_path": {{ gds_path | tojson }},
+      "local_path": {{ local_path | tojson }}
+    }
+  rate_limit_count: 2
+  rate_limit_period: 1
+
+discord:
+  label: Discord 웹훅
+  dispatcher_type: discord
+  method: POST
+  url_template: https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN
+  headers_template: |
+    {
+      "Content-Type": "application/json"
+    }
+  params_template: ""
+  body_type: json
+  body_template: |
+    {
+      "embeds": [
+        {
+          "color": {{ 5763719 if scan_mode == 'ADD' else (15548997 if scan_mode in ['REMOVE_FILE', 'REMOVE_FOLDER'] else (16776960 if scan_mode == 'REFRESH' else 3447003)) }},
+          "author": {
+            "name": {{ (channel or 'gds_tool') | tojson }}
+          },
+          "title": {{ (basename or mode) | tojson }},
+          "description": "# {{ scan_mode }}",
+          "fields": [
+            {"name": "Mode", "value": {{ mode | tojson }}, "inline": true},
+            {"name": "User", "value": {{ (user or 'system') | tojson }}, "inline": true},
+            {"name": "GDS Path", "value": {{ (gds_path[:1021] ~ '...' if gds_path | length > 1024 else gds_path) | tojson }}},
+            {"name": "Local Path", "value": {{ (local_path[:1021] ~ '...' if local_path | length > 1024 else local_path) | tojson }}},
+            {"name": "Occurred at", "value": {{ (item.created_time | default('') | string) | tojson }}}
+          ]
+        }
+      ]
+    }
+  buffer:
+    strategy: batch
+    interval: 5
+
+telegram:
+  label: Telegram 메시지
+  dispatcher_type: http
+  method: POST
+  url_template: https://api.telegram.org/botYOUR_BOT_TOKEN/sendMessage
+  headers_template: |
+    {
+      "Content-Type": "application/json"
+    }
+  params_template: ""
+  body_type: json
+  body_template: |
+    {% set visible_events = events[:4] %}
+    {% set scan_emoji = '🟢' if scan_mode == 'ADD' else ('🔴' if scan_mode in ['REMOVE_FILE', 'REMOVE_FOLDER'] else ('🟡' if scan_mode == 'REFRESH' else '🔵')) %}
+    {% set message = namespace(text='<b>' ~ ((channel or 'gds_tool') | e) ~ '</b>\n<b>' ~ ((basename or mode) | e) ~ '</b>\n' ~ scan_emoji ~ ' ' ~ (scan_mode | e) ~ ' · ' ~ event_count ~ '건\n') %}
+    {% for event in visible_events %}
+    {% set event_emoji = '🟢' if event.scan_mode == 'ADD' else ('🔴' if event.scan_mode in ['REMOVE_FILE', 'REMOVE_FOLDER'] else ('🟡' if event.scan_mode == 'REFRESH' else '🔵')) %}
+    {% set message.text = message.text ~ '\n<b>' ~ loop.index ~ '. ' ~ event_emoji ~ ' ' ~ (event.scan_mode | e) ~ '</b>\n<b>GDS Path</b>\n<code>' ~ ((event.gds_path[:347] ~ '...' if event.gds_path | length > 350 else event.gds_path) | e) ~ '</code>\n<b>Local Path</b>\n<code>' ~ ((event.local_path[:347] ~ '...' if event.local_path | length > 350 else event.local_path) | e) ~ '</code>' %}
+    {% endfor %}
+    {% if event_count > visible_events | length %}
+    {% set message.text = message.text ~ '\n\n외 ' ~ (event_count - (visible_events | length)) ~ '건 생략' %}
+    {% endif %}
+    {% set message.text = message.text ~ '\n\n<b>Mode:</b> ' ~ (mode | e) ~ '\n<b>User:</b> ' ~ ((user or 'system') | e) %}
+    {
+      "chat_id": "YOUR_CHAT_ID",
+      "parse_mode": "HTML",
+      "text": {{ message.text | tojson }}
+    }
+  rate_limit_count: 2
+  rate_limit_period: 1
+  buffer:
+    strategy: batch
+    interval: 5
+
+kavita:
+  label: Kavita 스캔
+  dispatcher_type: kavita
+  method: POST
+  url_template: ""
+  headers_template: |
+    {
+      "x-api-key": "YOUR_KAVITA_API_KEY",
+      "Content-Type": "application/json"
+    }
+  params_template: ""
+  body_type: none
+  body_template: ""
+  timeout: 60
+
+shyni:
+  label: Shyni 스캔
+  dispatcher_type: shyni
+  method: POST
+  url_template: ""
+  headers_template: |
+    {
+      "X-Plex-Token": "YOUR_SHYNI_TOKEN",
+      "Accept": "application/json"
+    }
+  params_template: ""
+  body_type: none
+  body_template: ""
+  timeout: 60
+
+bookoasis:
+  label: BookOasis 스캔
+  dispatcher_type: bookoasis
+  method: POST
+  url_template: ""
+  headers_template: ""
+  params_template: |
+    {
+      "token": "YOUR_BOOKOASIS_WEBHOOK_TOKEN"
+    }
+  body_type: none
+  body_template: ""
+  timeout: 60
+  buffer:
+    strategy: batch
+    interval: 5
+
+plex:
+  label: Plex 스캔
+  dispatcher_type: plex
+  method: POST
+  url_template: ""
+  headers_template: |
+    {
+      "X-Plex-Token": "YOUR_PLEX_TOKEN",
+      "Accept": "application/json"
+    }
+  params_template: ""
+  body_type: none
+  body_template: ""
+  timeout: 60
+
+stash:
+  label: Stash 스캔
+  dispatcher_type: http
+  method: POST
+  url_template: http://127.0.0.1:9999/graphql
+  headers_template: |
+    {
+      "ApiKey": "YOUR_STASH_API_KEY",
+      "Content-Type": "application/json"
+    }
+  params_template: ""
+  body_type: json
+  body_template: |
+    {% set target_path = dirname if ext else local_path %}
+    {% if scan_mode in ['REMOVE_FILE', 'REMOVE_FOLDER'] %}
+    {
+      "operationName": "MetadataClean",
+      "variables": {
+        "input": {
+          "paths": [{{ target_path | tojson }}],
+          "dryRun": false
+        }
+      },
+      "query": "mutation MetadataClean($input: CleanMetadataInput!){metadataClean(input: $input)}"
+    }
+    {% else %}
+    {
+      "operationName": "MetadataScan",
+      "variables": {
+        "input": {
+          "rescan": false,
+          "scanGenerateClipPreviews": false,
+          "scanGenerateCovers": true,
+          "scanGenerateImagePreviews": false,
+          "scanGeneratePhashes": false,
+          "scanGeneratePreviews": false,
+          "scanGenerateSprites": false,
+          "scanGenerateThumbnails": false,
+          "paths": [{{ target_path | tojson }}]
+        }
+      },
+      "query": "mutation MetadataScan($input: ScanMetadataInput!){metadataScan(input: $input)}"
+    }
+    {% endif %}
+  rate_limit_count: 2
+  rate_limit_period: 1

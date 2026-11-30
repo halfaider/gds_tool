@@ -1,0 +1,286 @@
+"""Dispatch 이력 응답 데이터 구성."""
+
+import re
+from datetime import datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+from ...model import ModelFPItem
+from ..persistence.models import (
+    ModelFPDestination,
+    ModelFPDispatchGroup,
+    ModelFPDispatchJob,
+    ModelFPDispatchLog,
+)
+from ..domain.status import (
+    ACTIVE_REQUEST_EXECUTION_STAGES,
+    RATE_LIMIT_EXECUTION_STAGE,
+    classify_event_status,
+    classify_group_status,
+    count_action_statuses,
+)
+
+
+def _serialize_dispatch_log(log_item: ModelFPDispatchLog) -> dict[str, Any]:
+    """이벤트 상세 화면에 표시할 Destination 실행 이력을 직렬화한다."""
+    data = log_item.as_dict()
+    context_data = data.pop('context_data', None)
+    if isinstance(context_data, dict):
+        data['local_path'] = context_data.get('local_path')
+    data.pop('request_headers', None)
+    data.pop('job_id', None)
+    # 이전 버전에서 저장한 VFS 성공 응답은 이력 상세에서 제외하되,
+    # 실패 응답은 다른 Destination과 동일하게 원인 분석에 사용할 수 있도록 표시한다.
+    request_url = str(data.get('request_url') or '')
+    if (
+        str(data.get('status') or '').upper() == 'SUCCESS'
+        and re.search(r'/vfs/(?:refresh|forget)(?:[?#]|$)', urlsplit(request_url).path, re.IGNORECASE)
+    ):
+        data['response_data'] = None
+    return data
+
+
+def _build_dispatch_event_data(
+    item: ModelFPItem, jobs: list[ModelFPDispatchJob],
+    logs: list[ModelFPDispatchLog], groups_by_id: dict[int, ModelFPDispatchGroup],
+    destinations_by_group: dict[int, list[ModelFPDestination]],
+    include_details: bool = True, include_groups: bool = True,
+) -> dict[str, Any]:
+    """GDS 이벤트 하나에 연결된 그룹 작업과 Destination 액션을 묶는다."""
+    jobs_by_id = {job.id: job for job in jobs}
+    logs_by_job = {}
+    legacy_logs = []
+    for log_item in logs:
+        if log_item.job_id is None or log_item.job_id not in jobs_by_id:
+            legacy_logs.append(log_item)
+        else:
+            logs_by_job.setdefault(log_item.job_id, []).append(log_item)
+
+    all_destinations_by_id = {
+        step.id: step
+        for group_steps in destinations_by_group.values()
+        for step in group_steps
+    }
+    group_results = []
+    latest_action_statuses = {}
+    latest_job_statuses = []
+    for job in jobs:
+        latest_job_statuses.append((job.status, job.execution_stage))
+        group = groups_by_id.get(job.group_id)
+        if job.destination_ids:
+            all_group_steps = [
+                all_destinations_by_id[destination_id]
+                for destination_id in job.destination_ids
+                if destination_id in all_destinations_by_id
+            ]
+        else:
+            all_group_steps = destinations_by_group.get(job.group_id, [])
+        job_logs = sorted(
+            logs_by_job.get(job.id, []),
+            key=lambda row: (row.created_time or datetime.min, row.id),
+        )
+        logs_by_destination = {}
+        for log_item in job_logs:
+            logs_by_destination.setdefault(log_item.destination_id, []).append(log_item)
+
+        if job.start_destination_id is not None:
+            start_index = next((
+                index for index, step in enumerate(all_group_steps)
+                if step.id == job.start_destination_id
+            ), None)
+            if start_index is not None:
+                group_steps = [
+                    step for index, step in enumerate(all_group_steps[start_index:], start=start_index)
+                    if (
+                        index == start_index
+                        or step.enabled
+                        or step.id in logs_by_destination
+                        or step.id in (job.destination_ids or [])
+                    )
+                ]
+            else:
+                group_steps = [
+                    step for step in all_group_steps
+                    if step.id in logs_by_destination
+                ]
+        else:
+            # 현재 비활성화된 단계라도 이 작업에서 실행한 로그가 있으면 이력에 표시한다.
+            group_steps = [
+
+
+                step for step in all_group_steps
+                if (
+                    step.enabled
+                    or step.id in logs_by_destination
+                    or step.id == job.current_destination_id
+                    or step.id in (job.destination_ids or [])
+                )
+            ]
+
+        actions = []
+        for step in group_steps:
+            step_logs = logs_by_destination.get(step.id, [])
+            status = step_logs[-1].status or 'ERROR' if step_logs else 'NOT_RUN'
+            details = (
+                [_serialize_dispatch_log(row) for row in step_logs]
+                if include_details else []
+            )
+
+            if job.current_destination_id == step.id:
+                if job.status == 'RUNNING' and job.execution_stage in ACTIVE_REQUEST_EXECUTION_STAGES:
+                    status = 'RUNNING'
+                elif job.status == 'RUNNING' and job.execution_stage == RATE_LIMIT_EXECUTION_STAGE:
+                    status = 'RATE_LIMIT_CHECK'
+                elif job.status == 'PENDING':
+                    # 내부 실행 단계는 큐 처리에 필요하지만 이력 화면에서는 모두 대기로 표시한다.
+                    status = 'PENDING'
+            elif not step_logs and job.status in ('PENDING', 'RUNNING'):
+                status = 'PENDING'
+            elif not step_logs and job.status == 'FAILED':
+                status = 'ERROR'
+
+            retry_state = None
+            if (
+                job.current_destination_id == step.id
+                and int(job.action_attempts or 0) > 0
+            ):
+                if job.status == 'PENDING':
+                    retry_state = 'WAITING'
+                elif job.status == 'RUNNING':
+                    if job.execution_stage in ACTIVE_REQUEST_EXECUTION_STAGES:
+                        retry_state = 'RUNNING'
+                    elif job.execution_stage == RATE_LIMIT_EXECUTION_STAGE:
+                        retry_state = 'PREPARING'
+
+            latest_action_statuses[(job.group_id, step.id)] = status
+            actions.append({
+                'destination_id': step.id,
+                'destination_name': step.name,
+                'server_type': step.server_type,
+                'status': status,
+                'retry_state': retry_state,
+                'details': details,
+            })
+
+        known_destination_ids = {step.id for step in all_group_steps}
+        for log_item in job_logs:
+            if log_item.destination_id in known_destination_ids:
+                continue
+            status = log_item.status or 'ERROR'
+            latest_action_statuses[(job.group_id, log_item.destination_id)] = status
+            actions.append({
+                'destination_id': log_item.destination_id,
+                'destination_name': log_item.destination_name or f'Destination #{log_item.destination_id}',
+                'server_type': None,
+                'status': status,
+                'details': (
+                    [_serialize_dispatch_log(log_item)] if include_details else []
+                ),
+            })
+
+        group_status = classify_group_status(
+            job.status,
+            job.execution_stage,
+            [action['status'] for action in actions],
+        )
+
+        if include_groups:
+            group_results.append({
+                'job_id': job.id,
+                'group_id': job.group_id,
+                'group_name': group.name if group else f'그룹 #{job.group_id}',
+                'job_status': job.status,
+                'status': group_status,
+                'attempt_count': job.attempt_count,
+                'action_attempts': job.action_attempts,
+                'current_destination_id': job.current_destination_id,
+                'execution_stage': job.execution_stage,
+
+                'available_time': (
+                    job.available_time.isoformat(sep=' ', timespec='seconds')
+                    if job.available_time else None
+                ),
+                'last_error': job.last_error,
+                'created_time': job.created_time.isoformat(sep=' ', timespec='seconds') if job.created_time else None,
+                'started_time': job.started_time.isoformat(sep=' ', timespec='seconds') if job.started_time else None,
+                'completed_time': (
+                    job.completed_time.isoformat(sep=' ', timespec='seconds')
+                    if job.completed_time else None
+                ),
+
+                'actions': actions,
+            })
+
+    # 이전 버전에서 생성된 job_id 없는 로그도 이벤트 상세에 포함한다.
+    legacy_by_group = {}
+    for log_item in legacy_logs:
+        destination = next((
+            step for steps in destinations_by_group.values()
+            for step in steps if step.id == log_item.destination_id
+        ), None)
+        group_id = destination.group_id if destination else None
+        key = group_id if group_id is not None else 0
+        legacy_by_group.setdefault(key, []).append(log_item)
+
+    for group_id, group_logs in legacy_by_group.items():
+        group = groups_by_id.get(group_id)
+        actions = []
+        logs_by_destination = {}
+        for log_item in sorted(
+            group_logs,
+            key=lambda row: (row.created_time or datetime.min, row.id),
+        ):
+            logs_by_destination.setdefault(log_item.destination_id, []).append(log_item)
+
+        for destination_id, destination_logs in logs_by_destination.items():
+            destination = next((
+                step for step in destinations_by_group.get(group_id, [])
+                if step.id == destination_id
+            ), None)
+            latest_log = destination_logs[-1]
+            status = latest_log.status or 'ERROR'
+            legacy_key = (group_id, destination_id)
+            if legacy_key not in latest_action_statuses:
+                latest_action_statuses[legacy_key] = status
+            actions.append({
+                'destination_id': destination_id,
+                'destination_name': latest_log.destination_name or f'Destination #{destination_id}',
+                'server_type': destination.server_type if destination else None,
+                'status': status,
+                'details': (
+                    [_serialize_dispatch_log(row) for row in destination_logs]
+                    if include_details else []
+                ),
+            })
+        if include_groups:
+            group_results.append({
+                'job_id': None,
+                'group_id': group_id or None,
+                'group_name': group.name if group else '이전 실행 이력',
+                'job_status': None,
+                'attempt_count': 0,
+                'last_error': None,
+                'created_time': None,
+                'started_time': None,
+                'completed_time': None,
+                'actions': actions,
+            })
+
+    action_statuses = list(latest_action_statuses.values())
+    event_status = classify_event_status(
+        item.dispatch_status,
+        latest_job_statuses,
+        action_statuses,
+        has_activity=bool(jobs or logs),
+    )
+    counts = count_action_statuses(action_statuses)
+    return {
+        'id': item.id,
+        'created_time': item.created_time.isoformat(sep=' ', timespec='seconds') if item.created_time else None,
+        'mode': item.mode,
+        'scan_mode': item.scan_mode or 'ADD',
+        'status': event_status,
+        'gds_path': item.gds_path or '',
+        'counts': counts,
+        'groups': group_results,
+    }

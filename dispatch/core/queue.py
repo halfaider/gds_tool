@@ -1,0 +1,848 @@
+"""DB 기반 Destination 작업 큐의 등록, 선점 및 상태 전이."""
+
+from datetime import datetime, timedelta
+from threading import Event
+from typing import Any
+
+from sqlalchemy import and_, or_
+from sqlalchemy.exc import IntegrityError
+
+from ..persistence.models import (
+    ModelFPDestination,
+    ModelFPDispatchGroup,
+    ModelFPDispatchJob,
+)
+from ..persistence.transaction import begin_write_transaction
+from ...model import ModelFPItem
+from ...setup import F, P, db
+from ..transport.http import format_dispatch_error, mask_sensitive_url
+from ..config.presets import get_destination_presets
+from .events import notify_dispatch_log_updated
+from ..persistence.logs import save_dispatch_log_in_transaction
+from ..destinations.registry import get_dispatcher
+from ..domain.paths import get_folder_buffer_key
+from ..domain.queue import DispatchQueuePolicy
+from ..domain.status import DEDICATED_QUEUE_STAGES, RATE_LIMIT_EXECUTION_STAGE
+from .buffer import (
+    DEBOUNCE_MAX_WAIT_SECONDS,
+    get_active_buffer_settings,
+    get_buffer_available_time,
+    get_buffer_settings,
+)
+
+
+_DISPATCH_LEASE_SECONDS = 300
+_DISPATCH_MAX_JOB_ATTEMPTS = 5
+_DISPATCH_HEARTBEAT_INTERVAL = 30
+
+
+def _get_dispatch_job_event_data(
+    job: ModelFPDispatchJob,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """작업에 저장된 수동 이벤트 스냅샷 또는 연결된 fp_item 원본을 반환한다."""
+    if job.fp_item_id is None:
+        item_data = job.item_data if isinstance(job.item_data, dict) else {}
+        raw_data = job.raw_data if isinstance(job.raw_data, dict) else {}
+        return item_data, raw_data
+
+    item = db.session.query(ModelFPItem).filter(
+        ModelFPItem.id == job.fp_item_id
+    ).first()
+    if item is None:
+        return None
+
+    item_data = (
+        item.as_dict()
+        if hasattr(item, 'as_dict')
+        else {
+            column.name: getattr(item, column.name)
+            for column in ModelFPItem.__table__.columns
+        }
+    )
+    raw_data = item.data if isinstance(item.data, dict) else {}
+    return item_data, raw_data
+
+
+class DispatchDeferred(Exception):
+    """Destination 실행을 일정 시간 뒤 DB 대기열에서 재개하도록 요청한다."""
+
+    def __init__(
+        self,
+        wait_seconds: float,
+        destination_id: int,
+        stage: str,
+        action_attempts: int = 0,
+        reason: str | None = None,
+    ) -> None:
+        """지연 실행에 필요한 대기 시간과 재개 위치를 보관한다."""
+        super().__init__(reason or stage)
+        self.wait_seconds = max(0.2, float(wait_seconds or 0.2))
+        self.destination_id = int(destination_id)
+        self.stage = stage
+        self.action_attempts = max(0, int(action_attempts or 0))
+        self.reason = str(reason or stage)
+
+
+def _set_dispatch_job_progress(
+    job_id: int | None,
+    worker_id: str | None,
+    destination_id: int | None,
+    stage: str,
+) -> None:
+    """현재 작업이 소유한 Destination 단계와 실행 상태를 갱신한다."""
+    if job_id is None or worker_id is None:
+        return
+    with F.app.app_context():
+        job = db.session.query(ModelFPDispatchJob).filter(
+            ModelFPDispatchJob.id == job_id,
+            ModelFPDispatchJob.status == 'RUNNING',
+            ModelFPDispatchJob.worker_id == worker_id,
+        ).first()
+        if job is None:
+            db.session.rollback()
+            raise RuntimeError(
+                f'Destination 작업 소유권을 잃어 실행 단계를 갱신할 수 없습니다. job_id={job_id}'
+            )
+        if job.current_destination_id != destination_id:
+            job.action_attempts = 0
+        job.current_destination_id = destination_id
+        job.execution_stage = stage
+        job.updated_time = datetime.now()
+        fp_item_id = job.fp_item_id
+        db.session.commit()
+    notify_dispatch_log_updated(fp_item_id)
+
+
+def _record_dispatch_failure(
+    item_dict: dict[str, Any],
+    raw_data: dict[str, Any],
+    destination_dict: dict[str, Any],
+    error_message: str,
+) -> None:
+    """그룹 접수 실패 이력을 원본 이벤트 삭제와 원자적으로 저장한다."""
+    item_dict = item_dict or {}
+    event_id = item_dict.get('id')
+    raw_snapshot = raw_data if isinstance(raw_data, dict) else item_dict.get('data', {})
+    try:
+        dispatcher = get_dispatcher(destination_dict, get_destination_presets())
+        request_fields = dispatcher.get_failure_log_fields(destination_dict)
+    except Exception:
+        connection = (destination_dict.get('server_config') or {}).get('connection') or {}
+        request_fields = {
+            'request_method': (destination_dict.get('method') or 'POST').upper(),
+            'request_url': mask_sensitive_url(
+                connection.get('url') or destination_dict.get('url_template') or ''
+            ),
+        }
+
+    log_data = {
+        'fp_item_id': event_id,
+        'gds_path': item_dict.get('gds_path'),
+        'scan_mode': item_dict.get('scan_mode'),
+        'context_data': {
+            'item': item_dict,
+            'raw': raw_snapshot if isinstance(raw_snapshot, dict) else {},
+        },
+        'destination_id': destination_dict.get('id'),
+        'destination_name': destination_dict.get('name') or '',
+        'status': 'ERROR',
+        'status_code': None,
+        'request_method': request_fields['request_method'],
+        'request_url': request_fields['request_url'],
+        'request_headers': None,
+        'request_body': None,
+        'response_data': None,
+        'error_message': format_dispatch_error('ERROR', error_message),
+        'elapsed_ms': 0,
+    }
+
+    try:
+        with F.app.app_context():
+            begin_write_transaction(db.session, ModelFPItem)
+            if event_id is not None and db.session.query(ModelFPItem.id).filter(
+                ModelFPItem.id == event_id
+            ).first() is None:
+                db.session.rollback()
+                P.logger.warning(
+                    'Skip dispatch failure log for deleted fp_item_id=%s',
+                    event_id,
+                )
+                return
+            save_dispatch_log_in_transaction(log_data)
+            db.session.commit()
+        notify_dispatch_log_updated(event_id)
+    except Exception:
+        with F.app.app_context():
+            db.session.rollback()
+        P.logger.exception(
+            'Failed to save dispatch failure log for destination_id=%s',
+            destination_dict.get('id'),
+        )
+
+
+def _enqueue_dispatch_group(
+    group_id: int,
+    fp_item_id: int | None,
+    item_dict: dict[str, Any],
+    raw_data: dict[str, Any],
+    failure_steps: list[dict[str, Any]],
+    dedupe_key: str,
+    start_destination_id: int | None = None,
+    force: bool = False,
+) -> bool:
+    """실행 작업을 DB에 영속적으로 등록한다. 중복 접수는 기존 작업으로 간주한다."""
+    raw_snapshot = raw_data if isinstance(raw_data, dict) else item_dict.get('data', {})
+    try:
+        with F.app.app_context():
+            begin_write_transaction(db.session, ModelFPItem)
+            if fp_item_id is not None and db.session.query(ModelFPItem.id).filter(
+                ModelFPItem.id == fp_item_id
+            ).with_for_update().first() is None:
+                raise RuntimeError(
+                    f'원본 GDS 변경 이벤트가 삭제되었습니다. fp_item_id={fp_item_id}'
+                )
+
+            existing = db.session.query(ModelFPDispatchJob.id).filter(
+                ModelFPDispatchJob.dedupe_key == dedupe_key
+            ).first()
+            if existing:
+                db.session.commit()
+                return True
+
+            if db.session.query(ModelFPDispatchGroup.id).filter(
+                ModelFPDispatchGroup.id == int(group_id)
+            ).first() is None:
+                raise RuntimeError(f'Destination 그룹을 찾을 수 없습니다. group_id={group_id}')
+
+            snapshot_ids = [
+                int(step['id'])
+                for step in (failure_steps or [])
+                if step.get('id') is not None
+            ]
+            existing_step_ids = {
+                row[0]
+                for row in db.session.query(ModelFPDestination.id).filter(
+                    ModelFPDestination.id.in_(snapshot_ids)
+                ).all()
+            } if snapshot_ids else set()
+            missing_step_ids = [
+                step_id for step_id in snapshot_ids
+                if step_id not in existing_step_ids
+            ]
+            if missing_step_ids:
+                raise RuntimeError(
+                    f'접수하려는 Destination 단계가 삭제되었습니다. destination_ids={missing_step_ids}'
+                )
+
+            now = datetime.now()
+            buffer_settings = []
+            if failure_steps and not force and start_destination_id is None:
+                first_step_buffer = get_buffer_settings(failure_steps[0])
+                if first_step_buffer['interval'] > 0:
+                    buffer_settings = [first_step_buffer]
+            folder_key = get_folder_buffer_key(item_dict)
+            pending_batch_jobs = []
+            if buffer_settings and folder_key:
+                pending_rows = db.session.query(ModelFPDispatchJob).filter(
+                    ModelFPDispatchJob.group_id == int(group_id),
+                    ModelFPDispatchJob.status == 'PENDING',
+
+                    ModelFPDispatchJob.current_destination_id.is_(None),
+
+                    ModelFPDispatchJob.start_destination_id.is_(None),
+                    ModelFPDispatchJob.execution_stage.is_(None),
+                    ModelFPDispatchJob.force.is_(False),
+                ).order_by(ModelFPDispatchJob.created_time).all()
+                pending_batch_jobs = [
+                    row for row in pending_rows
+                    if (
+                        list(row.destination_ids or []) == snapshot_ids
+                        and (
+                            (event_data := _get_dispatch_job_event_data(row)) is not None
+                            and get_folder_buffer_key(event_data[0]) == folder_key
+                        )
+                    )
+                ]
+
+            has_debounce = any(
+                item['strategy'] == 'debounce' for item in buffer_settings
+            )
+            batch_started = min(
+                (row.created_time for row in pending_batch_jobs if row.created_time),
+                default=now,
+            )
+            batch_deadlines = [
+                batch_started + timedelta(seconds=item['interval'])
+                for item in buffer_settings
+                if item['strategy'] == 'batch'
+            ]
+            debounce_deadlines = [
+                batch_started + timedelta(
+                    seconds=DEBOUNCE_MAX_WAIT_SECONDS,
+                )
+                for item in buffer_settings
+                if item['strategy'] == 'debounce'
+            ]
+            flush_deadlines = batch_deadlines + debounce_deadlines
+            batch_window_expired = bool(
+                pending_batch_jobs
+                and (
+                    any(row.available_time <= now for row in pending_batch_jobs)
+                    or (
+                        flush_deadlines
+                        and max(flush_deadlines) <= now
+                    )
+                )
+            )
+            if batch_window_expired:
+                for pending_job in pending_batch_jobs:
+                    pending_job.available_time = now
+                pending_batch_jobs = []
+                batch_started = now
+
+            available_time = get_buffer_available_time(
+                buffer_settings, batch_started, now,
+            ) if buffer_settings and folder_key else now
+
+            if pending_batch_jobs and has_debounce:
+                for pending_job in pending_batch_jobs:
+                    pending_job.available_time = available_time
+                    pending_job.updated_time = now
+
+            job = ModelFPDispatchJob()
+            job.dedupe_key = dedupe_key
+            job.group_id = int(group_id)
+            job.fp_item_id = fp_item_id
+            # fp_item이 있는 일반 이벤트는 원본 행에서 실행 시 다시 읽는다.
+            # fp_item이 없는 수동 주입만 재실행 가능한 스냅샷을 보존한다.
+            job.item_data = item_dict if fp_item_id is None else {}
+            job.raw_data = (
+                raw_snapshot if isinstance(raw_snapshot, dict) else {}
+            ) if fp_item_id is None else {}
+            job.destination_ids = snapshot_ids
+            job.start_destination_id = start_destination_id
+            job.force = bool(force)
+            job.available_time = available_time
+            db.session.add(job)
+            db.session.commit()
+        notify_dispatch_log_updated(fp_item_id)
+        return True
+    except IntegrityError:
+        with F.app.app_context():
+            db.session.rollback()
+            existing = db.session.query(ModelFPDispatchJob.id).filter(
+                ModelFPDispatchJob.dedupe_key == dedupe_key
+            ).first()
+            if existing:
+                return True
+    except Exception as exc:
+        with F.app.app_context():
+            db.session.rollback()
+        error_message = f'DB 작업 대기열 등록 실패: {mask_sensitive_url(str(exc))}'
+        for step in failure_steps:
+            _record_dispatch_failure(item_dict, raw_snapshot, step, error_message)
+        P.logger.exception(error_message)
+        return False
+
+    error_message = 'DB 작업 대기열의 중복 키를 확인하지 못했습니다.'
+    for step in failure_steps:
+        _record_dispatch_failure(item_dict, raw_snapshot, step, error_message)
+    return False
+
+
+def _get_dispatch_buffer_wait_seconds(
+    jobs: list[dict[str, Any]],
+    destination_id: int,
+    buffer_settings: dict[str, Any],
+) -> float:
+    """같은 폴더의 단계별 대기 작업을 찾아 batch/debounce 종료 시각을 계산한다."""
+    if not jobs:
+        return 0.0
+
+    now = datetime.now()
+    first_job = jobs[0]
+    folder_key = get_folder_buffer_key(first_job.get('item_data') or {})
+    if not folder_key:
+        return 0.0
+
+    with F.app.app_context():
+        pending_rows = db.session.query(ModelFPDispatchJob).filter(
+            ModelFPDispatchJob.group_id == first_job['group_id'],
+            ModelFPDispatchJob.status == 'PENDING',
+            ModelFPDispatchJob.current_destination_id == destination_id,
+            ModelFPDispatchJob.start_destination_id == first_job.get('start_destination_id'),
+            ModelFPDispatchJob.force == bool(first_job.get('force')),
+            ModelFPDispatchJob.execution_stage == 'BUFFER_WAIT',
+        ).order_by(ModelFPDispatchJob.created_time).all()
+        pending_rows = [
+            row for row in pending_rows
+            if (
+                list(row.destination_ids or []) == list(first_job.get('destination_ids') or [])
+                and (
+                    (event_data := _get_dispatch_job_event_data(row)) is not None
+                    and get_folder_buffer_key(event_data[0]) == folder_key
+                )
+            )
+        ]
+
+        buffer_started = min(
+            (
+                row.updated_time or row.created_time
+                for row in pending_rows
+                if row.updated_time or row.created_time
+            ),
+            default=now,
+        )
+        interval = float(buffer_settings.get('interval') or 0)
+        debounce_expired = (
+            buffer_settings.get('strategy') == 'debounce'
+            and buffer_started + timedelta(
+                seconds=DEBOUNCE_MAX_WAIT_SECONDS,
+            ) <= now
+        )
+        if debounce_expired or any(
+            row.available_time and row.available_time <= now
+            for row in pending_rows
+        ):
+            for row in pending_rows:
+                row.available_time = now
+            pending_rows = []
+            buffer_started = now
+
+        if buffer_settings.get('strategy') == 'batch':
+            deadline = buffer_started + timedelta(seconds=interval)
+        else:
+            deadline = min(
+                now + timedelta(seconds=interval),
+                buffer_started + timedelta(
+                    seconds=DEBOUNCE_MAX_WAIT_SECONDS,
+                ),
+            )
+            for row in pending_rows:
+                row.available_time = deadline
+
+        db.session.commit()
+
+    return max(0.2, (deadline - now).total_seconds())
+
+
+def _claim_dispatch_job_row(
+    job: ModelFPDispatchJob,
+    worker_id: str,
+    queue_policy: DispatchQueuePolicy | None,
+    now: datetime,
+    pending_stage: Any,
+    running_stage: Any,
+    event_data: tuple[dict[str, Any], dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """작업 한 건을 조건부 UPDATE로 선점해 동시 작업자의 중복 선점을 막는다."""
+    if event_data is None:
+        event_data = _get_dispatch_job_event_data(job)
+    if event_data is None:
+        return None, False
+    item_data, raw_data = event_data
+
+    recovering = job.status == 'RUNNING'
+    attempt_count = int(job.attempt_count or 0) + (1 if recovering else 0)
+    conditions = [ModelFPDispatchJob.id == job.id]
+    if recovering:
+        conditions.extend((
+            ModelFPDispatchJob.status == 'RUNNING',
+            ModelFPDispatchJob.lease_until <= now,
+            ModelFPDispatchJob.worker_id == job.worker_id,
+            running_stage,
+        ))
+    else:
+        conditions.extend((
+            ModelFPDispatchJob.status == 'PENDING',
+            ModelFPDispatchJob.available_time <= now,
+
+            pending_stage,
+        ))
+
+
+    if job.execution_stage is None:
+        conditions.append(ModelFPDispatchJob.execution_stage.is_(None))
+    else:
+
+        conditions.append(ModelFPDispatchJob.execution_stage == job.execution_stage)
+
+    if recovering and attempt_count > _DISPATCH_MAX_JOB_ATTEMPTS:
+        updated = db.session.query(ModelFPDispatchJob).filter(*conditions).update({
+            'status': 'FAILED',
+            'worker_id': None,
+            'lease_until': None,
+            'completed_time': now,
+            'updated_time': now,
+            'last_error': '작업자 비정상 종료로 최대 재시도 횟수를 초과했습니다.',
+            'execution_stage': 'FAILED',
+            'attempt_count': attempt_count,
+        }, synchronize_session=False)
+        if updated:
+            P.logger.error(
+                'Job permanently failed after worker loss: job_id=%s', job.id,
+            )
+        return None, bool(updated)
+
+    execution_stage = (
+        queue_policy.running_stage
+        if queue_policy is not None
+        else RATE_LIMIT_EXECUTION_STAGE
+        if job.current_destination_id is not None
+        else job.execution_stage
+    )
+    updated = db.session.query(ModelFPDispatchJob).filter(*conditions).update({
+        'status': 'RUNNING',
+        'worker_id': worker_id,
+        'lease_until': now + timedelta(seconds=_DISPATCH_LEASE_SECONDS),
+        'started_time': now,
+        'updated_time': now,
+        'attempt_count': attempt_count,
+        'execution_stage': execution_stage,
+        'last_error': None,
+    }, synchronize_session=False)
+    if updated != 1:
+        return None, False
+
+    return {
+        'id': job.id,
+        'group_id': job.group_id,
+        'fp_item_id': job.fp_item_id,
+        'item_data': item_data,
+        'raw_data': raw_data,
+        'destination_ids': job.destination_ids or [],
+        'start_destination_id': job.start_destination_id,
+        'current_destination_id': job.current_destination_id,
+        'execution_stage': execution_stage,
+        'action_attempts': int(job.action_attempts or 0),
+        'force': bool(job.force),
+        'attempt_count': attempt_count,
+    }, True
+
+
+def _claim_dispatch_job(
+    worker_id: str,
+    queue_policy: DispatchQueuePolicy | None = None,
+) -> dict[str, Any] | None:
+    """공용 DB 큐에서 지정된 실행 단계의 작업 하나를 원자적으로 선점한다."""
+    now = datetime.now()
+    stage = ModelFPDispatchJob.execution_stage
+    if queue_policy is not None:
+        pending_stage = stage == queue_policy.pending_stage
+        running_stage = stage == queue_policy.running_stage
+    else:
+        pending_stage = or_(
+            stage.is_(None),
+            stage.notin_(DEDICATED_QUEUE_STAGES),
+        )
+        running_stage = or_(
+            stage.is_(None),
+            stage.notin_(DEDICATED_QUEUE_STAGES),
+        )
+
+    with F.app.app_context():
+        begin_write_transaction(db.session, ModelFPDispatchJob)
+        event_exists = db.session.query(ModelFPItem.id).filter(
+            ModelFPItem.id == ModelFPDispatchJob.fp_item_id
+        ).exists()
+        eligible = and_(
+            or_(
+                and_(
+                    ModelFPDispatchJob.status == 'PENDING',
+                    ModelFPDispatchJob.available_time <= now,
+                    pending_stage,
+                ),
+                and_(
+                    ModelFPDispatchJob.status == 'RUNNING',
+                    ModelFPDispatchJob.lease_until.isnot(None),
+                    ModelFPDispatchJob.lease_until <= now,
+                    running_stage,
+                ),
+            ),
+            or_(
+                ModelFPDispatchJob.fp_item_id.is_(None),
+                event_exists,
+
+            ),
+        )
+        job = db.session.query(ModelFPDispatchJob).filter(eligible).order_by(
+            ModelFPDispatchJob.id
+
+        ).first()
+        if job is None:
+            db.session.rollback()
+            return None
+
+        if job.fp_item_id is not None and db.session.query(ModelFPItem.id).filter(
+            ModelFPItem.id == job.fp_item_id
+        ).with_for_update().first() is None:
+            event_id = job.fp_item_id
+            db.session.rollback()
+            cleaned = ModelFPItem.cleanup_dispatch_history_for_missing_event(event_id)
+            P.logger.warning(
+                '%s for deleted fp_item_id=%s',
+                'Discarded orphaned destination history'
+                if cleaned else 'Deferred orphaned destination cleanup until active jobs finish',
+                event_id,
+            )
+            return None
+
+        job_event_data = _get_dispatch_job_event_data(job)
+        if job_event_data is None:
+            db.session.rollback()
+            return None
+        job_item_data, _job_raw_data = job_event_data
+
+        is_lease_recovery = job.status == 'RUNNING'
+        destination_dicts = []
+        if not job.force and job.destination_ids:
+            destination_dicts = [
+                row.as_dict()
+                for row in db.session.query(ModelFPDestination).filter(
+                    ModelFPDestination.id.in_(job.destination_ids)
+                ).all()
+            ]
+        destination_by_id = {
+            int(item['id']): item for item in destination_dicts
+        }
+        active_buffer_settings = get_active_buffer_settings(destination_dicts)
+        folder_key = get_folder_buffer_key(job_item_data)
+        buffered = bool(active_buffer_settings and folder_key)
+
+        collect_batch = False
+        if not job.force and folder_key:
+            if queue_policy is not None or job.current_destination_id is not None:
+                current_step = destination_by_id.get(int(job.current_destination_id or 0))
+                collect_batch = bool(
+                    current_step
+                    and get_buffer_settings(current_step)['interval'] > 0
+                )
+                if queue_policy is not None:
+                    buffered = collect_batch
+            elif job.execution_stage is None and job.start_destination_id is None:
+                first_step = destination_by_id.get(
+                    int((job.destination_ids or [0])[0])
+                )
+                collect_batch = bool(
+                    first_step
+                    and get_buffer_settings(first_step)['interval'] > 0
+                )
+            else:
+                collect_batch = buffered
+
+        selected_jobs = [job]
+        if collect_batch:
+            if is_lease_recovery:
+                candidate_query = db.session.query(ModelFPDispatchJob).filter(
+                    ModelFPDispatchJob.group_id == job.group_id,
+                    ModelFPDispatchJob.status == 'RUNNING',
+                    ModelFPDispatchJob.worker_id == job.worker_id,
+                    ModelFPDispatchJob.lease_until <= now,
+                    ModelFPDispatchJob.current_destination_id == job.current_destination_id,
+                    ModelFPDispatchJob.start_destination_id == job.start_destination_id,
+                    ModelFPDispatchJob.force == job.force,
+                    running_stage,
+                )
+            else:
+                candidate_query = db.session.query(ModelFPDispatchJob).filter(
+                    ModelFPDispatchJob.group_id == job.group_id,
+                    ModelFPDispatchJob.status == 'PENDING',
+                    ModelFPDispatchJob.available_time <= now,
+                    ModelFPDispatchJob.current_destination_id == job.current_destination_id,
+                    ModelFPDispatchJob.start_destination_id == job.start_destination_id,
+                    ModelFPDispatchJob.force == job.force,
+                    pending_stage,
+                )
+            if job.execution_stage is None:
+                candidate_query = candidate_query.filter(
+                    ModelFPDispatchJob.execution_stage.is_(None)
+                )
+            else:
+                candidate_query = candidate_query.filter(
+                    ModelFPDispatchJob.execution_stage == job.execution_stage
+                )
+            for candidate in candidate_query.order_by(ModelFPDispatchJob.id).all():
+                if candidate.id == job.id:
+                    continue
+                if list(candidate.destination_ids or []) != list(job.destination_ids or []):
+                    continue
+                candidate_event_data = _get_dispatch_job_event_data(candidate)
+                if candidate_event_data is None:
+                    continue
+                if get_folder_buffer_key(candidate_event_data[0]) != folder_key:
+                    continue
+                selected_jobs.append((candidate, candidate_event_data))
+                if (
+                    queue_policy is not None
+                    and queue_policy.max_batch_size is not None
+                    and len(selected_jobs) >= queue_policy.max_batch_size
+                ):
+                    break
+
+
+        first_job_data, first_changed = _claim_dispatch_job_row(
+            job, worker_id, queue_policy, now, pending_stage, running_stage,
+            event_data=job_event_data,
+        )
+        if not first_changed:
+
+            db.session.rollback()
+            return None
+        if first_job_data is None:
+            db.session.commit()
+            return None
+
+        job_data_list = [first_job_data]
+        for candidate, candidate_event_data in selected_jobs[1:]:
+            candidate_data, _ = _claim_dispatch_job_row(
+                candidate, worker_id, queue_policy, now, pending_stage, running_stage,
+                event_data=candidate_event_data,
+            )
+            if candidate_data is not None:
+                job_data_list.append(candidate_data)
+
+        db.session.commit()
+        notify_dispatch_log_updated([
+            job_data.get('fp_item_id') for job_data in job_data_list
+        ])
+        job_data = dict(job_data_list[0])
+        job_data['batch_jobs'] = job_data_list
+        job_data['buffered'] = buffered
+        job_data['collect_batch'] = collect_batch
+        return job_data
+
+
+def _renew_dispatch_job_lease(job_id: int, worker_id: str) -> bool:
+    """작업 소유권을 확인하고 lease 만료 시각을 연장한다."""
+    now = datetime.now()
+    with F.app.app_context():
+        updated = db.session.query(ModelFPDispatchJob).filter(
+            ModelFPDispatchJob.id == job_id,
+            ModelFPDispatchJob.status == 'RUNNING',
+            ModelFPDispatchJob.worker_id == worker_id,
+        ).update({
+            'lease_until': now + timedelta(seconds=_DISPATCH_LEASE_SECONDS),
+            'updated_time': now,
+        }, synchronize_session=False)
+        db.session.commit()
+        return updated == 1
+
+
+def _finish_dispatch_job(
+    job: dict[str, Any],
+    worker_id: str,
+    error: str | None = None,
+) -> None:
+    """작업을 성공 또는 실패 상태로 종료 처리한다."""
+    now = datetime.now()
+    values = {
+        'updated_time': now,
+        'worker_id': None,
+        'lease_until': None,
+        'last_error': str(error)[:4000] if error else None,
+    }
+    if error:
+        next_attempt_count = int(job.get('attempt_count') or 0) + 1
+        if next_attempt_count <= _DISPATCH_MAX_JOB_ATTEMPTS:
+            delay = min(300, 5 * (2 ** max(0, next_attempt_count - 1)))
+            values.update({
+                'status': 'PENDING',
+                'available_time': now + timedelta(seconds=delay),
+                'completed_time': None,
+                'execution_stage': 'RETRY_WAIT',
+                'attempt_count': next_attempt_count,
+            })
+        else:
+            values.update({
+                'status': 'FAILED',
+                'completed_time': now,
+                'execution_stage': 'FAILED',
+                'attempt_count': next_attempt_count,
+            })
+    else:
+        values.update({
+            'status': 'SUCCESS',
+            'completed_time': now,
+            'current_destination_id': None,
+            'execution_stage': 'COMPLETED',
+            'action_attempts': 0,
+        })
+
+    with F.app.app_context():
+        updated = db.session.query(ModelFPDispatchJob).filter(
+            ModelFPDispatchJob.id == job['id'],
+            ModelFPDispatchJob.status == 'RUNNING',
+            ModelFPDispatchJob.worker_id == worker_id,
+        ).update(values, synchronize_session=False)
+        db.session.commit()
+
+    if updated:
+        notify_dispatch_log_updated(job.get('fp_item_id'))
+    if updated and job.get('fp_item_id') is not None:
+        ModelFPItem.cleanup_dispatch_history_for_missing_event(job['fp_item_id'])
+
+
+def _defer_dispatch_job(
+    job: dict[str, Any],
+    worker_id: str,
+    deferred: DispatchDeferred,
+
+) -> None:
+    """작업을 지연 상태로 돌리고 다음 실행 시각을 설정한다."""
+    now = datetime.now()
+    available_time = now + timedelta(seconds=deferred.wait_seconds)
+    with F.app.app_context():
+        updated = db.session.query(ModelFPDispatchJob).filter(
+
+            ModelFPDispatchJob.id == job['id'],
+            ModelFPDispatchJob.status == 'RUNNING',
+            ModelFPDispatchJob.worker_id == worker_id,
+        ).update({
+            'status': 'PENDING',
+            'worker_id': None,
+            'lease_until': None,
+            'available_time': available_time,
+            'completed_time': None,
+            'updated_time': now,
+            'current_destination_id': deferred.destination_id,
+            'execution_stage': deferred.stage,
+            'action_attempts': deferred.action_attempts,
+            'last_error': (
+                None if deferred.stage == 'BUFFER_WAIT'
+                else deferred.reason[:4000]
+            ),
+        }, synchronize_session=False)
+        db.session.commit()
+
+    if updated:
+        notify_dispatch_log_updated(job.get('fp_item_id'))
+    if updated and job.get('fp_item_id') is not None:
+        ModelFPItem.cleanup_dispatch_history_for_missing_event(job['fp_item_id'])
+
+    if updated:
+        P.logger.debug(
+            'Deferred job=%s destination=%s stage=%s retry=%s wait=%.1fs',
+            job['id'], deferred.destination_id, deferred.stage,
+            deferred.action_attempts, deferred.wait_seconds,
+        )
+    else:
+        P.logger.warning(
+            'Could not defer job=%s; worker lease is no longer owned',
+            job['id'],
+        )
+
+
+def _dispatch_job_heartbeat(
+    job_id: int,
+    worker_id: str,
+    stop_event: Event,
+) -> None:
+    """작업 실행 중 주기적으로 lease를 갱신한다."""
+    while not stop_event.wait(_DISPATCH_HEARTBEAT_INTERVAL):
+        try:
+            if not _renew_dispatch_job_lease(job_id, worker_id):
+                return
+        except Exception as exc:
+            P.logger.warning(
+                'Lease renewal failed for job_id=%s: %s', job_id, exc,
+            )

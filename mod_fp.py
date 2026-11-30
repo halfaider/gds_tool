@@ -1,16 +1,25 @@
+import json
+import sqlite3
+from contextlib import closing
 from urllib.parse import urljoin
+from typing import Any
 
 from support import SupportDiscord
 
 from .setup import *
+from .model import ModelFPItem
+from .mod_fp_dispatch import PageFPDispatch
+from .dispatch.core.dispatch import dispatch_event
+from .dispatch.persistence.migrations import migrate_fp_v4_to_v5
 
 
 class ModuleFP(PluginModuleBase):
 
-    def __init__(self, P):
+    def __init__(self, P: Any) -> None:
+        """GDS 변경사항 모듈과 Dispatch 관리 페이지를 초기화한다."""
         super(ModuleFP, self).__init__(P, name='fp', first_menu='setting')
         self.db_default = {
-            f'{self.name}_db_version' : '4',
+            f'{self.name}_db_version' : '5',
             f'{self.name}_use_plexscan' : 'False',
             f'{self.name}_ignore_rule' : '',
             f'{self.name}_change_rule' : '',
@@ -20,47 +29,63 @@ class ModuleFP(PluginModuleBase):
             f'{self.name}_broadcast_path' : '/ROOT/GDRIVE/VIDEO',
         }
         self.web_list_model = ModelFPItem
+        self.set_page_list([PageFPDispatch])
 
-    def process_discord_data(self, data):
-        #P.logger.warning(d(data))
-        try:
-            db_item = ModelFPItem.process_discord_data(data)
+    def process_discord_data(self, data: dict[str, Any]) -> None:
+        """수신 이벤트를 저장하고 설정에 따라 플렉스 스캔과 Dispatch를 실행한다."""
+        db_item = ModelFPItem.process_discord_data(data)
+        if db_item is None:
+            return
 
-            if P.ModelSetting.get_bool(f'{self.name}_use_plexscan') == False:
-                return
-            ignore_list = P.ModelSetting.get_list(f'{self.name}_ignore_rule')
-            for ignore in ignore_list:
-                if ignore in db_item.gds_path:
+        # 플렉스 스캔과 Dispatch가 독립적으로 진행될 수 있도록
+        if P.ModelSetting.get_bool(f'{self.name}_use_plexscan'):
+            try:
+                ignore_list = P.ModelSetting.get_list(f'{self.name}_ignore_rule')
+                ignored = any(
+                    ignore and ignore in (db_item.gds_path or '')
+                    for ignore in ignore_list
+                )
+                if ignored:
                     db_item.status = 'IGNORE'
                     db_item.save()
-                    return
-            change_list = P.ModelSetting.get_list(f'{self.name}_change_rule')
-            ret = db_item.gds_path
-            if ret == None: return
-            for rule in change_list:
-                tmp = rule.split('|')
-                ret = ret.replace(tmp[0].strip(), tmp[1].strip())
-            if ret[0] != '/':
-                ret = ret.replace('/', '\\')
+                else:
+                    ret = db_item.gds_path or ''
+                    for rule in P.ModelSetting.get_list(f'{self.name}_change_rule'):
+                        if '|' not in rule:
+                            continue
+                        src, dst = rule.split('|', 1)
+                        src = src.strip()
+                        if src:
+                            ret = ret.replace(src, dst.strip())
 
-            db_item.local_path = ret
+                    if ret:
+                        if not ret.startswith('/'):
+                            ret = ret.replace('/', '\\')
+                        db_item.local_path = ret
 
-            PP = F.PluginManager.get_plugin_instance('plex_mate')
-            PP.ModelScanItem(
-                ret,
-                mode=db_item.scan_mode,
-                callback_id=f"gds_tool_{db_item.id}",
-                callback_url=urljoin(
-                    F.SystemModelSetting.get('ddns'),
-                    "/gds_tool/api/fp/scan_completed",
-                ),
-            ).save()
+                        PP = F.PluginManager.get_plugin_instance('plex_mate')
+                        if PP is None:
+                            raise RuntimeError('plex_mate 플러그인을 찾을 수 없습니다.')
+                        PP.ModelScanItem(
+                            ret,
+                            mode=db_item.scan_mode,
+                            callback_id=f"gds_tool_{db_item.id}",
+                            callback_url=urljoin(
+                                F.SystemModelSetting.get('ddns'),
+                                "/gds_tool/api/fp/scan_completed",
+                            ),
+                        ).save()
 
-            db_item.status = "SCAN_REQUEST"
-            db_item.save()
-        except Exception as e: 
-            P.logger.error(f"Exception:{str(e)}")
-            P.logger.error(traceback.format_exc())
+                        db_item.status = "SCAN_REQUEST"
+                        db_item.save()
+            except Exception:
+                P.logger.exception("plex_mate 스캔 요청 오류")
+
+        if P.ModelSetting.get_bool(f'{self.name}_use_dispatch'):
+            try:
+                dispatch_event(db_item, data)
+            except Exception:
+                P.logger.exception("GDS Dispatch 오류")
 
     def process_command(self, command, arg1, arg2, arg3, req):
         if command == 'broadcast':
@@ -117,97 +142,57 @@ class ModuleFP(PluginModuleBase):
                 SupportDiscord.send_discord_bot_message(json.dumps(bot), "https://discord.com/api/webhooks/1250002567623344171/oeDaF6COyoVzqdw0BZk3qgT4hsKtmpqjdQJTTVRS-fCq0gBM7-J7rr52fXnziiAhkWT1")
                 ret['msg'] = '전송하였습니다.'
             return jsonify(ret)
-        except Exception as e: 
-            P.logger.error(f"Exception:{str(e)}")
-            P.logger.error(traceback.format_exc())
+        except Exception as e:
+            P.logger.exception('FP 모듈 명령 처리 오류')
             ret['ret'] = 'error'
             ret['msg'] = str(e)
         return jsonify(ret)
 
-
-    def migration(self):
+    def migration(self) -> None:
+        """FP DB 버전 1~3 및 4→5 마이그레이션을 수행한다."""
         try:
-            import sqlite3
-            db_file = F.app.config['SQLALCHEMY_BINDS'][P.package_name].replace('sqlite:///', '').split('?')[0]
-            #logger.error(db_file)
-            #if P.ModelSetting.get(f'{self.name}_db_version') == '3':
-            if P.ModelSetting.get(f'{self.name}_db_version') in ['1', '2', '3']:
-                with F.app.app_context():
-                    connection = sqlite3.connect(db_file)
-                    cursor = connection.cursor()
-                    query = f'ALTER TABLE "{self.name}_item" ADD scan_mode VARCHAR'
-                    cursor.execute(query)
-                    connection.close()
-                    P.ModelSetting.set(f'{self.name}_db_version', '4')
+            with F.app.app_context():
+                db_file = (
+                    F.app.config['SQLALCHEMY_BINDS'][P.package_name]
+                    .replace('sqlite:///', '')
+                    .split('?')[0]
+                )
+                version_key = f'{self.name}_db_version'
+                current_version = str(P.ModelSetting.get(version_key) or '')
+
+                # v1~v3: fp_item.scan_mode 추가 후 v4로 승격한다.
+                if current_version in ('1', '2', '3'):
+                    with closing(sqlite3.connect(db_file, timeout=30)) as connection:
+                        connection.execute('PRAGMA busy_timeout=30000')
+                        columns = {
+                            row[1]
+                            for row in connection.execute('PRAGMA table_info("fp_item")')
+                        }
+                        if 'scan_mode' not in columns:
+                            with connection:
+                                connection.execute(
+                                    'ALTER TABLE "fp_item" ADD scan_mode VARCHAR'
+                                )
+                    P.ModelSetting.set(version_key, '4')
                     db.session.flush()
-        except Exception as e:
-            logger.error(f"Exception:{str(e)}")
-            logger.error(traceback.format_exc())
+                    current_version = '4'
 
+                # v4 -> v5: 기존 이벤트를 보존하면서 Dispatch 상태 컬럼과 인덱스를 추가한다.
+                if current_version == '4':
+                    for change in migrate_fp_v4_to_v5(db_file):
+                        P.logger.info(f'DB 마이그레이션: {change}')
+                    P.ModelSetting.set(version_key, '5')
+                    db.session.flush()
 
-
-
-class ModelFPItem(ModelBase):
-    P = P
-    __tablename__ = 'fp_item'
-    __table_args__ = {'mysql_collate': 'utf8_general_ci'}
-    __bind_key__ = P.package_name
-
-    id = db.Column(db.Integer, primary_key=True)
-    created_time = db.Column(db.DateTime)
-
-    mode = db.Column(db.String)
-    data = db.Column(db.JSON)
-    status = db.Column(db.String)
-    gds_path = db.Column(db.String)
-    local_path = db.Column(db.String)
-    scan_mode = db.Column(db.String)
-
-    def __init__(self):
-        self.created_time = datetime.now()
-        self.status = 'READY'
-
-    
-    @classmethod
-    def make_query(cls, req, order='desc', search='', option1='all', option2='all'):
-        with F.app.app_context():
-            query = db.session.query(cls)
-            query = cls.make_query_search(F.db.session.query(cls), search, cls.gds_path)
-
-            if option1 != 'all':
-                query = query.filter(cls.mode == option1)
-            if option2 != 'all':
-                query = query.filter(cls.status.like(option2 + '%'))
-            query = query.order_by(desc(cls.id)) if order == 'desc' else query.order_by(cls.id)
-            return query  
-
-    @classmethod
-    def process_discord_data(cls, data):
-        try:
-            P.logger.debug(data)
-            db_item = ModelFPItem()
-            if data['ch'] == 'bot_gds_vod':
-                db_item.mode = 'VOD'
-                db_item.scan_mode = 'ADD'
-                db_item.data = data
-                db_item.gds_path = data['msg']['data']['r_fold'] + '/' + data['msg']['data']['r_file']
-            elif data['ch'] == 'bot_gds_movie':
-                db_item.mode = 'MOVIE'
-                db_item.scan_mode = 'ADD'
-                db_item.data = data
-                db_item.gds_path = data['msg']['data']['gds_path']
-            elif data['ch'] == 'bot_gds_av':
-                db_item.mode = 'AV'
-                db_item.scan_mode = 'ADD'
-                db_item.data = data
-                db_item.gds_path = data['msg']['data']['gds_path']
-            elif data['ch'] == 'bot_gds_user':
-                db_item.mode = 'USER'
-                db_item.scan_mode = data['msg']['data']['scan_mode']
-                db_item.data = data
-                db_item.gds_path = data['msg']['data']['gds_path']
-            db_item.save()
-            return db_item
-        except Exception as e:
-            P.logger.error(f"Exception:{str(e)}")
-            P.logger.error(traceback.format_exc())   
+                # VACUUM은 트랜잭션 내부에서 실행할 수 없으므로 세션을 먼저 커밋한다.
+                db.session.commit()
+                with closing(sqlite3.connect(db_file, timeout=30)) as connection:
+                    connection.execute('PRAGMA busy_timeout=30000')
+                    connection.execute('VACUUM')
+                    integrity = connection.execute('PRAGMA integrity_check').fetchone()[0]
+                    if integrity != 'ok':
+                        raise RuntimeError(f'VACUUM 후 DB 무결성 검사 실패: {integrity}')
+                P.logger.info('DB VACUUM 및 무결성 검사 완료')
+        except Exception:
+            db.session.rollback()
+            P.logger.exception('GDS Tool FP DB 마이그레이션 실패')

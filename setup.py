@@ -23,6 +23,7 @@ setting = {
                     {'uri': 'setting', 'name': '설정'},
                     {'uri': 'list', 'name': '수신목록'},
                     {'uri': 'broadcast', 'name': '방송하기'},
+                    {'uri': 'dispatch', 'name': '배포'},
                     {'uri': 'manual/files/gds.md', 'name': '매뉴얼'},
                 ]
             },
@@ -60,9 +61,9 @@ try:
     from .mod_activity import ModuleActivity
     from .mod_cdn import ModuleCdn
     from .mod_fp import ModuleFP
-    from .mod_request import ModelRequestItem, ModuleRequest
+    from .mod_request import ModuleRequest
     from .mod_upload import ModuleUpload
-    from .model import ModelActivity
+    from .model import ModelActivity, ModelRequestItem
 
     if os.path.exists(os.path.join(os.path.dirname(__file__), 'mod_route.py')):
         from .mod_route import ModuleRoute
@@ -87,5 +88,6 @@ except Exception as e:
     P.logger.error(traceback.format_exc())
 
 P.add_copy = P.logic.get_module('request').add_copy
+P.cache = F.get_cache('gds_tool') if callable(F.get_cache) else None
 
 logger = P.logger

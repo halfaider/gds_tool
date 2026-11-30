@@ -1,6 +1,7 @@
 from support.expand.rclone import SupportRclone
 
 from .setup import *
+from .model import ModelRequestItem
 
 
 class ModuleRequest(PluginModuleBase):
@@ -256,59 +257,4 @@ class ModuleRequest(PluginModuleBase):
         thread = threading.Thread(target=func, args=(self, source_id, remote_path))
         thread.setDaemon(True)
         thread.start()
-
-
-
-
-
-class ModelRequestItem(ModelBase):
-    P = P
-    __tablename__ = 'request_item'
-    __table_args__ = {'mysql_collate': 'utf8_general_ci'}
-    __bind_key__ = P.package_name
-
-    id = db.Column(db.Integer, primary_key=True)
-    created_time = db.Column(db.DateTime)
-
-    copy_type = db.Column(db.String) # folder, file
-    source_id = db.Column(db.String)
-    target_name = db.Column(db.String) # 폴더면 폴더명, 파일이면 파일명
-
-    call_from = db.Column(db.String)
-    board_type = db.Column(db.String)
-    category_type = db.Column(db.String)
-    remote_path = db.Column(db.String) 
-    size = db.Column(db.Integer)
-    count = db.Column(db.Integer)
-
-    status = db.Column(db.String) # 'ready' 'request' 'clone' 'completed'
-    clone_completed_time = db.Column(db.DateTime)
-    completed_time = db.Column(db.DateTime)
-    request_time = db.Column(db.DateTime)
-
-    clone_folderid = db.Column(db.String) 
-
-
-    def __init__(self):
-        self.created_time = datetime.now()
-        self.status = 'ready'
-
-    @classmethod
-    def get_by_source_id(cls, source_id):
-        with F.app.app_context():
-            return db.session.query(cls).filter_by(source_id=source_id).first()
-    
-    
-    @classmethod
-    def make_query(cls, req, order='desc', search='', option1='all', option2='all'):
-        with F.app.app_context():
-            query = db.session.query(cls)
-            query = cls.make_query_search(F.db.session.query(cls), search, cls.target_name)
-
-            if option1 != 'all':
-                query = query.filter(cls.board_type == option1)
-            if option2 != 'all':
-                query = query.filter(cls.status.like(option2 + '%'))
-            query = query.order_by(desc(cls.id)) if order == 'desc' else query.order_by(cls.id)
-            return query  
 
