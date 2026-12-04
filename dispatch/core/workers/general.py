@@ -2,8 +2,11 @@
 
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from threading import Event, Lock, Thread
 from typing import Any
+
+from sqlalchemy import or_
 
 from ....model import ModelFPItem
 from ...persistence.models import ModelFPDispatchJob
@@ -185,15 +188,29 @@ def stop_dispatch_workers() -> None:
 
 
 def _reconcile_pending_dispatch_items(stop_event: Event) -> None:
-    """미접수 이벤트를 주기적으로 찾아 DB 작업 대기열에 다시 등록한다."""
+    """미접수 이벤트 재접수와 고아 Dispatch 이력 정리를 주기적으로 수행한다."""
     while not stop_event.is_set():
         last_id = 0
         try:
+            deleted_jobs, deleted_logs = (
+                ModelFPItem.cleanup_orphaned_dispatch_history()
+            )
+            if deleted_jobs or deleted_logs:
+                P.logger.info(
+                    'Reconciled orphaned Dispatch history: jobs=%s logs=%s',
+                    deleted_jobs, deleted_logs,
+                )
+
             while not stop_event.is_set():
                 with F.app.app_context():
+                    now = datetime.now()
                     items = db.session.query(ModelFPItem).filter(
                         ModelFPItem.dispatch_status == 'PENDING',
                         ModelFPItem.id > last_id,
+                        or_(
+                            ModelFPItem.dispatch_retry_at.is_(None),
+                            ModelFPItem.dispatch_retry_at <= now,
+                        ),
                     ).order_by(ModelFPItem.id).limit(100).all()
                     snapshots = [
                         (item.id, item.as_dict(), item.data)
@@ -206,8 +223,21 @@ def _reconcile_pending_dispatch_items(stop_event: Event) -> None:
                 for item_id, item_data, raw_data in snapshots:
                     if stop_event.is_set():
                         return
-                    dispatch_event(item_data, raw_data=raw_data)
-                    last_id = item_id
+                    try:
+                        result = dispatch_event(item_data, raw_data=raw_data)
+                        if result.failed_group_ids and not result.retry_scheduled:
+                            P.logger.error(
+                                'Pending Dispatch event failed without a retry '
+                                'reservation: fp_item_id=%s failed_groups=%s',
+                                item_id, result.failed_group_ids,
+                            )
+                    except Exception:
+                        P.logger.exception(
+                            'Pending Dispatch event ingress failed: fp_item_id=%s',
+                            item_id,
+                        )
+                    finally:
+                        last_id = item_id
         except Exception:
             with F.app.app_context():
                 db.session.rollback()

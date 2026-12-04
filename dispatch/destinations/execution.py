@@ -43,13 +43,21 @@ def execute_http_request(
         if isinstance(raw_data, dict)
         else item_snapshot.get('data', {})
     )
+    path_error = None
+    try:
+        local_path = renderer.apply_path_rules(
+            item_snapshot.get('gds_path') or '',
+            path_rules=destination_dict.get('path_rules'),
+        )
+    except ValueError as exc:
+        local_path = ''
+        path_error = str(exc)
+
     log_data = {
         'fp_item_id': item_snapshot.get('id'),
         'gds_path': item_snapshot.get('gds_path'),
-        'local_path': renderer.apply_path_rules(
-            item_snapshot.get('gds_path') or '',
-            path_rules=destination_dict.get('path_rules'),
-        ),
+        'local_path': local_path,
+        'path_error': path_error,
         'scan_mode': item_snapshot.get('scan_mode'),
         # 이벤트 ID가 없는 수동 실행 이력도 재실행할 수 있도록 요청 시점의 데이터를 보존한다.
         'context_data': {
@@ -70,6 +78,9 @@ def execute_http_request(
     }
 
     try:
+        if path_error:
+            raise ValueError(path_error)
+
         rendered = (
             rendered_request
             if rendered_request is not None

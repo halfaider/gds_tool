@@ -1,6 +1,5 @@
 """Dispatch 그룹과 Destination 설정 CRUD를 처리한다."""
 
-import json
 import re
 from datetime import datetime
 from typing import Any
@@ -12,7 +11,7 @@ from ..persistence.models import (
     ModelFPDispatchJob,
 )
 from ...setup import F, db
-from ..persistence.transaction import begin_write_transaction
+from ..persistence.transaction import write_transaction_scope
 from ..config.destination import (
     normalize_buffer_settings,
     normalize_destination_path_rules,
@@ -21,6 +20,7 @@ from ..config.destination import (
 from ..destinations.config import get_destination_config
 from ..config.presets import get_destination_presets
 from ..transport.http import restore_sensitive_template, restore_sensitive_url
+from .payload import parse_json_object
 
 
 def _normalize_group_conditions(raw_conditions: Any) -> dict[str, Any]:
@@ -91,18 +91,36 @@ class DispatchSettingsHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """Destination 그룹과 실행 단계 순서를 저장한다."""
-        payload = json.loads(arg1) if isinstance(arg1, str) else (arg1 or {})
         try:
+            payload = parse_json_object(arg1, label='그룹 저장 데이터')
             conditions = _normalize_group_conditions(payload.get('conditions'))
+            raw_group_id = payload.get('id')
+            if isinstance(raw_group_id, bool):
+                raise ValueError('Destination 그룹 ID가 올바르지 않습니다.')
+            if raw_group_id in (None, ''):
+                group_id = None
+            else:
+                try:
+                    group_id = int(raw_group_id)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(
+                        'Destination 그룹 ID가 올바르지 않습니다.'
+                    ) from exc
+                if group_id <= 0 or (
+                    isinstance(raw_group_id, float)
+                    and raw_group_id != group_id
+                ):
+                    raise ValueError('Destination 그룹 ID가 올바르지 않습니다.')
         except ValueError as exc:
             return {'ret': 'error', 'msg': str(exc)}
-        with F.app.app_context():
-            group_id = payload.get('id')
+        with F.app.app_context(), write_transaction_scope(
+            db.session, ModelFPDispatchGroup,
+        ):
             group_item = (
                 db.session.query(ModelFPDispatchGroup).filter(
-                    ModelFPDispatchGroup.id == int(group_id)
+                    ModelFPDispatchGroup.id == group_id
                 ).first()
-                if group_id else ModelFPDispatchGroup()
+                if group_id is not None else ModelFPDispatchGroup()
             )
             if group_item is None:
                 return {'ret': 'error', 'msg': 'Destination 그룹을 찾을 수 없습니다.'}
@@ -133,7 +151,6 @@ class DispatchSettingsHandlerMixin:
             ).all()
             step_by_id = {item.id: item for item in steps}
             if set(destination_ids) != set(step_by_id):
-                db.session.rollback()
                 return {
                     'ret': 'error',
                     'msg': '그룹의 실행 단계 목록이 변경되었습니다. 다시 열어 저장하세요.',
@@ -163,20 +180,24 @@ class DispatchSettingsHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """대기 작업이 없는 Destination 그룹을 삭제한다."""
-        with F.app.app_context():
-            begin_write_transaction(db.session, ModelFPDispatchGroup)
+        try:
+            group_id = int(arg1)
+        except (TypeError, ValueError, OverflowError):
+            return {'ret': 'error', 'msg': 'Destination 그룹 ID가 올바르지 않습니다.'}
+
+        with F.app.app_context(), write_transaction_scope(
+            db.session, ModelFPDispatchGroup,
+        ):
             group_item = db.session.query(ModelFPDispatchGroup).filter(
-                ModelFPDispatchGroup.id == int(arg1)
+                ModelFPDispatchGroup.id == group_id
             ).first()
             if group_item is None:
-                db.session.rollback()
                 return {'ret': 'warning', 'msg': 'Destination 그룹을 찾을 수 없습니다.'}
             active_job = db.session.query(ModelFPDispatchJob.id).filter(
                 ModelFPDispatchJob.group_id == group_item.id,
                 ModelFPDispatchJob.status.in_(('PENDING', 'RUNNING')),
             ).first()
             if active_job:
-                db.session.rollback()
                 return {
                     'ret': 'error',
                     'msg': '대기 중이거나 실행 중인 작업이 있습니다. 작업이 완료된 뒤 그룹을 삭제하세요.',
@@ -193,23 +214,33 @@ class DispatchSettingsHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """Destination 단계 설정을 검증하고 저장한다."""
-        payload = json.loads(arg1) if isinstance(arg1, str) else (arg1 or {})
-        with F.app.app_context():
-            begin_write_transaction(db.session, ModelFPDispatchGroup)
-            try:
-                group_id = int(payload.get('group_id'))
-            except (TypeError, ValueError):
-                return {'ret': 'error', 'msg': 'Destination 그룹을 선택하세요.'}
+        try:
+            payload = parse_json_object(arg1, label='Destination 저장 데이터')
+        except ValueError as exc:
+            return {'ret': 'error', 'msg': str(exc)}
+        try:
+            group_id = int(payload.get('group_id'))
+        except (TypeError, ValueError, OverflowError):
+            return {'ret': 'error', 'msg': 'Destination 그룹을 선택하세요.'}
+
+        wh_id = payload.get('id')
+        try:
+            destination_id = int(wh_id) if wh_id else None
+        except (TypeError, ValueError, OverflowError):
+            return {'ret': 'error', 'msg': 'Destination ID가 올바르지 않습니다.'}
+
+        with F.app.app_context(), write_transaction_scope(
+            db.session, ModelFPDispatchGroup,
+        ):
             group_item = db.session.query(ModelFPDispatchGroup).filter(
                 ModelFPDispatchGroup.id == group_id
             ).first()
             if group_item is None:
                 return {'ret': 'error', 'msg': 'Destination 그룹을 찾을 수 없습니다.'}
 
-            wh_id = payload.get('id')
             wh = (
                 db.session.query(ModelFPDestination).filter(
-                    ModelFPDestination.id == int(wh_id)
+                    ModelFPDestination.id == destination_id
                 ).first()
                 if wh_id else ModelFPDestination()
             )
@@ -346,10 +377,7 @@ class DispatchSettingsHandlerMixin:
                 if len(existing_steps) >= 100:
                     return {'ret': 'error', 'msg': '그룹당 실행 단계는 최대 100개까지 등록할 수 있습니다.'}
                 wh.sort_order = max([item.sort_order or 0 for item in existing_steps] or [-1]) + 1
-            else:
-                requested_order = payload.get('sort_order')
-                if requested_order is not None:
-                    wh.sort_order = max(0, int(requested_order))
+            # 기존 Destination의 순서는 dispatch_reorder에서만 변경한다.
             wh.updated_time = datetime.now()
             db.session.add(wh)
             db.session.commit()
@@ -360,15 +388,20 @@ class DispatchSettingsHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """그룹 내 Destination 실행 순서를 저장한다."""
-        payload = json.loads(arg1) if isinstance(arg1, str) else (arg1 or {})
+        try:
+            payload = parse_json_object(arg1, label='Destination 순서 데이터')
+        except ValueError as exc:
+            return {'ret': 'error', 'msg': str(exc)}
         try:
             group_id = int(payload.get('group_id'))
             destination_ids = [int(item) for item in payload.get('ids', [])]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return {'ret': 'error', 'msg': 'Destination 순서 데이터가 올바르지 않습니다.'}
         if len(destination_ids) > 100 or len(destination_ids) != len(set(destination_ids)):
             return {'ret': 'error', 'msg': 'Destination 순서 목록이 올바르지 않습니다.'}
-        with F.app.app_context():
+        with F.app.app_context(), write_transaction_scope(
+            db.session, ModelFPDestination,
+        ):
             steps = db.session.query(ModelFPDestination).filter(
                 ModelFPDestination.group_id == group_id
             ).all()
@@ -399,13 +432,18 @@ class DispatchSettingsHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """활성 작업에서 사용하지 않는 Destination 단계를 삭제한다."""
-        with F.app.app_context():
-            begin_write_transaction(db.session, ModelFPDestination)
+        try:
+            destination_id = int(arg1)
+        except (TypeError, ValueError, OverflowError):
+            return {'ret': 'error', 'msg': 'Destination ID가 올바르지 않습니다.'}
+
+        with F.app.app_context(), write_transaction_scope(
+            db.session, ModelFPDestination,
+        ):
             destination = db.session.query(ModelFPDestination).filter(
-                ModelFPDestination.id == int(arg1)
+                ModelFPDestination.id == destination_id
             ).first()
             if destination is None:
-                db.session.rollback()
                 return {'ret': 'warning', 'msg': 'Destination을 찾을 수 없습니다.'}
             active_job = db.session.query(ModelFPDispatchJob.id).filter(
                 ModelFPDispatchJob.group_id == destination.group_id,
@@ -421,7 +459,6 @@ class DispatchSettingsHandlerMixin:
                 for row in snapshot_jobs
             )
             if active_job or is_in_active_snapshot:
-                db.session.rollback()
                 return {
                     'ret': 'error',
                     'msg': '대기 중이거나 실행 중인 작업에서 사용하는 단계입니다. 작업이 완료된 뒤 삭제하세요.',

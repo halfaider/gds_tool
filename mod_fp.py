@@ -10,7 +10,10 @@ from .setup import *
 from .model import ModelFPItem
 from .mod_fp_dispatch import PageFPDispatch
 from .dispatch.core.dispatch import dispatch_event
-from .dispatch.persistence.migrations import migrate_fp_v4_to_v5
+from .dispatch.persistence.migrations import (
+    migrate_fp_v4_to_v5,
+    migrate_fp_v5_to_v6,
+)
 
 
 class ModuleFP(PluginModuleBase):
@@ -19,7 +22,7 @@ class ModuleFP(PluginModuleBase):
         """GDS 변경사항 모듈과 Dispatch 관리 페이지를 초기화한다."""
         super(ModuleFP, self).__init__(P, name='fp', first_menu='setting')
         self.db_default = {
-            f'{self.name}_db_version' : '5',
+            f'{self.name}_db_version' : '6',
             f'{self.name}_use_plexscan' : 'False',
             f'{self.name}_ignore_rule' : '',
             f'{self.name}_change_rule' : '',
@@ -149,7 +152,7 @@ class ModuleFP(PluginModuleBase):
         return jsonify(ret)
 
     def migration(self) -> None:
-        """FP DB 버전 1~3 및 4→5 마이그레이션을 수행한다."""
+        """FP DB를 최신 Dispatch 스키마 v6으로 마이그레이션한다."""
         try:
             with F.app.app_context():
                 db_file = (
@@ -159,6 +162,8 @@ class ModuleFP(PluginModuleBase):
                 )
                 version_key = f'{self.name}_db_version'
                 current_version = str(P.ModelSetting.get(version_key) or '')
+
+                version_changed = False
 
                 # v1~v3: fp_item.scan_mode 추가 후 v4로 승격한다.
                 if current_version in ('1', '2', '3'):
@@ -173,15 +178,25 @@ class ModuleFP(PluginModuleBase):
                                 connection.execute(
                                     'ALTER TABLE "fp_item" ADD scan_mode VARCHAR'
                                 )
-                    P.ModelSetting.set(version_key, '4')
-                    db.session.flush()
                     current_version = '4'
+                    version_changed = True
 
                 # v4 -> v5: 기존 이벤트를 보존하면서 Dispatch 상태 컬럼과 인덱스를 추가한다.
                 if current_version == '4':
                     for change in migrate_fp_v4_to_v5(db_file):
                         P.logger.info(f'DB 마이그레이션: {change}')
-                    P.ModelSetting.set(version_key, '5')
+                    current_version = '5'
+                    version_changed = True
+
+                # v5 -> v6: 접수 실패 이벤트의 재시도 상태와 조회 인덱스를 추가한다.
+                if current_version == '5':
+                    for change in migrate_fp_v5_to_v6(db_file):
+                        P.logger.info(f'DB 마이그레이션: {change}')
+                    current_version = '6'
+                    version_changed = True
+
+                if version_changed:
+                    P.ModelSetting.set(version_key, current_version)
                     db.session.flush()
 
                 # VACUUM은 트랜잭션 내부에서 실행할 수 없으므로 세션을 먼저 커밋한다.

@@ -595,7 +595,7 @@ function render_event_detail(eventData) {
     if (groupItem.created_time) html += '접수: ' + escapeHtml(groupItem.created_time) + ' ';
     if (groupItem.started_time) html += '· 시작: ' + escapeHtml(groupItem.started_time) + ' ';
     if (groupItem.completed_time) html += '· 완료: ' + escapeHtml(groupItem.completed_time);
-    if (groupItem.attempt_count) html += ' · 작업 시도: ' + groupItem.attempt_count;
+    if (groupItem.attempt_count) html += ' · 워커 복구 시도: ' + groupItem.attempt_count;
     if (groupItem.action_attempts) html += ' · 액션 재시도: ' + groupItem.action_attempts;
     html += '</div>';
     if (groupItem.last_error) {

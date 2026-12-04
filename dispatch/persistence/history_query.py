@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from sqlalchemy import String, and_, cast, or_
+from sqlalchemy import and_, func, literal, or_
 from sqlalchemy.orm import aliased
 
 from .models import (
@@ -11,6 +11,23 @@ from .models import (
     ModelFPDispatchLog,
 )
 from ..domain.status import NON_FAILURE_ACTION_STATUSES, RATE_LIMIT_EXECUTION_STAGE
+
+
+def _json_array_contains_id(
+    session: Any,
+    job_item: Any,
+    item_id: Any,
+) -> Any:
+    """SQLite JSON 배열에서 정수 ID가 정확히 포함되는지 확인한다."""
+    json_values = func.json_each(job_item.destination_ids).table_valued(
+        'value', 'type',
+    ).alias()
+    return session.query(literal(1)).select_from(
+        json_values,
+    ).filter(
+        json_values.c.type == 'integer',
+        json_values.c.value == item_id,
+    ).correlate(job_item).exists()
 
 
 def build_dispatch_event_status_filters(
@@ -27,24 +44,6 @@ def build_dispatch_event_status_filters(
     legacy_job = aliased(ModelFPDispatchJob)
     legacy_job_log = aliased(ModelFPDispatchLog)
     legacy_job_destination = aliased(ModelFPDestination)
-
-    def json_array_contains_id(json_column: Any, item_id: Any) -> Any:
-        """JSON 정수 배열에서 정확히 일치하는 ID를 찾는다(SQLite/MySQL 공용)."""
-        json_text = cast(json_column, String)
-        value = cast(item_id, String)
-        return or_(
-            json_text == '[' + value + ']',
-            json_text.like('%[' + value + ',%'),
-            json_text.like('%[' + value + ', %'),
-            json_text.like('%, ' + value + ',%'),
-            json_text.like('%,' + value + ',%'),
-            json_text.like('%, ' + value + ', %'),
-            json_text.like('%,' + value + ', %'),
-            json_text.like('%, ' + value + ']'),
-            json_text.like('%,' + value + ']'),
-            json_text.like('%, ' + value + ' ]'),
-            json_text.like('%,' + value + ' ]'),
-        )
 
     def job_covers_destination(
         job_item: Any, destination_id: Any,
@@ -65,7 +64,7 @@ def build_dispatch_event_status_filters(
             job_item.destination_ids.is_(None),
         )
         return or_(
-            json_array_contains_id(job_item.destination_ids, destination_id),
+            _json_array_contains_id(session, job_item, destination_id),
             job_item.start_destination_id == destination_id,
             job_item.current_destination_id == destination_id,
             job_log_exists,

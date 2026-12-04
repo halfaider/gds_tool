@@ -183,6 +183,7 @@ class ModelFPDispatchJob(ModelBase):
     completed_time = db.Column(db.DateTime)
     lease_until = db.Column(db.DateTime, index=True)
 
+    # SUCCESS는 최신 Destination 이력이 모두 SUCCESS인 경우에만 기록한다.
     status = db.Column(db.String(16), nullable=False, default='PENDING', index=True)
     group_id = db.Column(db.Integer, nullable=False, index=True)
     fp_item_id = db.Column(db.Integer, index=True)
@@ -195,6 +196,7 @@ class ModelFPDispatchJob(ModelBase):
     action_attempts = db.Column(db.Integer, nullable=False, default=0)
     force = db.Column(db.Boolean, nullable=False, default=False)
 
+    # Lease 만료에 따른 워커 복구 시도 횟수만 저장한다.
     attempt_count = db.Column(db.Integer, nullable=False, default=0)
     worker_id = db.Column(db.String(128), index=True)
     last_error = db.Column(db.Text)

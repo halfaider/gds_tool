@@ -10,7 +10,11 @@ from .settings import DispatchSettingsHandlerMixin
 from .testing import DispatchTestingHandlerMixin
 from ..config.presets import get_destination_presets
 from ..destinations.config import get_destination_ui_options
-from ..transport.http import mask_sensitive_template, mask_sensitive_url
+from ..transport.http import (
+    _is_sensitive_key,
+    mask_sensitive_template,
+    mask_sensitive_url,
+)
 
 
 class FPDispatchHandler(
@@ -46,12 +50,8 @@ class FPDispatchHandler(
         """API 응답에서 인증 비밀값을 제거하고 설정 여부만 남긴다."""
         if isinstance(value, dict):
             result = {}
-            secret_keys = {
-                'password', 'token', 'secret', 'api_key', 'client_secret',
-                'access_key', 'private_key', 'webhook_token',
-            }
             for key, item in value.items():
-                if str(key).lower() in secret_keys:
+                if _is_sensitive_key(key):
                     result[f'{key}_configured'] = bool(item)
                 else:
                     result[key] = FPDispatchHandler._sanitize_server_config(item)

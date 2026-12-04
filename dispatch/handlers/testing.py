@@ -5,13 +5,11 @@ from typing import Any
 
 from ...model import ModelFPItem
 from ...setup import F, P
-from ..core.dispatch import (
-    dispatch_event,
-    find_matching_dispatch_groups,
-)
+from ..core.dispatch import dispatch_event
 from ..core.ingress import simulate_manual_inject
 from ..core.runner import run_single_dispatch
 from ..domain.metadata import normalize_event_metadata
+from .payload import parse_json_object
 
 
 class DispatchTestingHandlerMixin:
@@ -47,7 +45,12 @@ class DispatchTestingHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """선택한 Destination 단계를 테스트 실행한다."""
-        payload = json.loads(arg1) if isinstance(arg1, str) else (arg1 or {})
+        try:
+            payload = parse_json_object(
+                arg1, label='Destination 테스트 데이터',
+            )
+        except ValueError as exc:
+            return {'ret': 'error', 'msg': str(exc)}
         DispatchTestingHandlerMixin._save_dispatch_inject_state(
             payload.get('state'),
         )
@@ -103,7 +106,10 @@ class DispatchTestingHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """수동 이벤트를 검증하거나 Destination 대기열에 등록한다."""
-        payload = json.loads(arg1) if isinstance(arg1, str) else (arg1 or {})
+        try:
+            payload = parse_json_object(arg1, label='수동 주입 데이터')
+        except ValueError as exc:
+            return {'ret': 'error', 'msg': str(exc)}
         DispatchTestingHandlerMixin._save_dispatch_inject_state(
             payload.get('state'),
         )
@@ -218,11 +224,19 @@ class DispatchTestingHandlerMixin:
                 'data': simulation,
             }
 
-        matched_groups = find_matching_dispatch_groups(
-            item_dict, raw_data=raw_data,
-        )
-        if not matched_groups:
-            dispatch_event(item_dict, raw_data=raw_data)
+        try:
+            result = dispatch_event(item_dict, raw_data=raw_data)
+        except Exception:
+            P.logger.exception('수동 Dispatch 접수 실패')
+            return {
+                'ret': 'error',
+                'mode': 'live',
+                'dispatched_ids': [],
+                'msg': 'Dispatch 접수 중 오류가 발생했습니다. 서버 로그를 확인하세요.',
+            }
+
+        dispatched_ids = list(result.dispatched_group_ids)
+        if not result.matched_group_ids:
             return {
                 'ret': 'warning',
                 'mode': 'live',
@@ -230,20 +244,25 @@ class DispatchTestingHandlerMixin:
                 'msg': '조건에 일치하는 배포 그룹이 없습니다.',
             }
 
-        dispatched = dispatch_event(item_dict, raw_data=raw_data)
-        if len(dispatched) != len(matched_groups):
+        if result.failed_group_ids:
             return {
                 'ret': 'error',
                 'mode': 'live',
-                'dispatched_ids': dispatched,
+                'dispatched_ids': dispatched_ids,
+                'failed_ids': list(result.failed_group_ids),
                 'msg': (
-                    f'{len(matched_groups)}개 그룹 중 {len(dispatched)}개만 '
-                    'DB 대기열에 등록했습니다. 실패한 그룹의 실행 이력을 확인하세요.'
+                    f'{len(result.matched_group_ids)}개 그룹 중 '
+                    f'{len(dispatched_ids)}개만 DB 대기열에 등록했습니다. '
+                    + (
+                        '실패 그룹은 자동 재시도 예약되었습니다.'
+                        if result.retry_scheduled
+                        else '자동 재시도할 수 있는 저장된 이벤트가 없습니다.'
+                    )
                 ),
             }
         return {
             'ret': 'success',
             'mode': 'live',
-            'dispatched_ids': dispatched,
-            'msg': f'{len(dispatched)}개 그룹을 DB 대기열에 등록했습니다.',
+            'dispatched_ids': dispatched_ids,
+            'msg': f'{len(dispatched_ids)}개 그룹을 DB 대기열에 등록했습니다.',
         }

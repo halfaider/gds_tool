@@ -126,12 +126,18 @@ class ModelFPItem(ModelBase):
     # SKIPPED: Dispatch 비활성화, PENDING: 접수 대기, NO_MATCH: 조건 일치 그룹 없음,
     # ENQUEUED: 작업 대기열 등록, DELETED: Dispatch 이력에서 삭제
     dispatch_status = db.Column(db.String(16), default='SKIPPED', index=True)
+    dispatch_retry_count = db.Column(db.Integer, nullable=False, default=0)
+    dispatch_retry_at = db.Column(db.DateTime, index=True)
+    dispatch_failure_logged = db.Column(db.Boolean, nullable=False, default=False)
 
     def __init__(self) -> None:
         """변경 이벤트의 생성 시각과 기본 처리 상태를 설정한다."""
         self.created_time = datetime.now()
         self.status = 'READY'
         self.dispatch_status = 'SKIPPED'
+        self.dispatch_retry_count = 0
+        self.dispatch_retry_at = None
+        self.dispatch_failure_logged = False
 
     @classmethod
     def _get_dispatch_history_tables(cls) -> tuple[Any, Any]:

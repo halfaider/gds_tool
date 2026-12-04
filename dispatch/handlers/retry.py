@@ -1,6 +1,5 @@
 """Dispatch 이벤트와 실행 로그의 재시도 명령을 처리한다."""
 
-import json
 import uuid
 from typing import Any
 
@@ -13,6 +12,7 @@ from ..persistence.models import (
 from ...setup import F, db
 from ..core.ingress import find_matching_dispatch_groups
 from ..core.queue import _enqueue_dispatch_group
+from .payload import parse_json_object
 
 
 class DispatchRetryHandlerMixin:
@@ -80,7 +80,12 @@ class DispatchRetryHandlerMixin:
         with F.app.app_context():
             db.session.query(ModelFPItem).filter(
                 ModelFPItem.id == event_id
-            ).update({'dispatch_status': 'ENQUEUED'}, synchronize_session=False)
+            ).update({
+                'dispatch_status': 'ENQUEUED',
+                'dispatch_retry_count': 0,
+                'dispatch_retry_at': None,
+                'dispatch_failure_logged': False,
+            }, synchronize_session=False)
             db.session.commit()
         return {
             'ret': 'success',
@@ -92,12 +97,17 @@ class DispatchRetryHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """선택한 Destination 단계부터 후속 단계를 다시 실행하도록 등록한다."""
-        payload = json.loads(arg1) if isinstance(arg1, str) else (arg1 or {})
+        try:
+            payload = parse_json_object(
+                arg1, label='Destination 단계 재시도 데이터',
+            )
+        except ValueError as exc:
+            return {'ret': 'error', 'msg': str(exc)}
         try:
             event_id = int(payload.get('event_id'))
             group_id = int(payload.get('group_id'))
             destination_id = int(payload.get('destination_id'))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return {'ret': 'error', 'msg': '이벤트 또는 Destination 식별자가 올바르지 않습니다.'}
 
         with F.app.app_context():
@@ -147,7 +157,12 @@ class DispatchRetryHandlerMixin:
         with F.app.app_context():
             db.session.query(ModelFPItem).filter(
                 ModelFPItem.id == event_id
-            ).update({'dispatch_status': 'ENQUEUED'}, synchronize_session=False)
+            ).update({
+                'dispatch_status': 'ENQUEUED',
+                'dispatch_retry_count': 0,
+                'dispatch_retry_at': None,
+                'dispatch_failure_logged': False,
+            }, synchronize_session=False)
             db.session.commit()
         return {
             'ret': 'success',

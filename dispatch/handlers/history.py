@@ -1,6 +1,5 @@
 """Dispatch 실행 이력 조회 명령을 처리한다."""
 
-import json
 from typing import Any
 
 from sqlalchemy import desc, or_
@@ -15,6 +14,7 @@ from ..persistence.models import (
 from ...setup import F, P, db
 from .history_data import _build_dispatch_event_data
 from ..persistence.history_query import build_dispatch_event_status_filters
+from .payload import parse_json_object
 
 
 class DispatchHistoryHandlerMixin:
@@ -73,7 +73,12 @@ class DispatchHistoryHandlerMixin:
             return {'ret': 'success', 'state': state}
 
         if arg1 == 'save':
-            payload = json.loads(arg2) if isinstance(arg2, str) else (arg2 or {})
+            try:
+                payload = parse_json_object(
+                    arg2, label='GDS 변경 이력 검색 상태',
+                )
+            except ValueError as exc:
+                return {'ret': 'error', 'msg': str(exc)}
             try:
                 state = {
                     'page': str(max(1, min(1000000, int(payload.get('page') or 1)))),
@@ -124,7 +129,12 @@ class DispatchHistoryHandlerMixin:
         allowed_scan_modes = ('all', 'ADD', 'REMOVE_FILE', 'REMOVE_FOLDER', 'REFRESH')
         page = max(1, int(arg1 or 1))
         per_page = min(100, max(10, int(arg2 or 10)))
-        filter_opt = json.loads(arg3) if isinstance(arg3, str) and arg3 else {}
+        try:
+            filter_opt = parse_json_object(
+                arg3, label='GDS 변경 이력 조회 필터',
+            )
+        except ValueError as exc:
+            return {'ret': 'error', 'msg': str(exc)}
         new_item_ids = set()
         if page == 1 and filter_opt.get('order', 'desc') == 'desc':
             raw_new_item_ids = filter_opt.get('new_item_ids', [])
