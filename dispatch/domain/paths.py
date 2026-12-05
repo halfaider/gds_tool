@@ -1,7 +1,17 @@
 """Dispatch 공통 경로 규칙."""
 
+import ntpath
+import posixpath
 from pathlib import PurePosixPath
+from types import ModuleType
 from typing import Any
+
+
+def get_path_module(path: str) -> ModuleType:
+    """경로 구분 형식에 맞는 표준 경로 모듈을 반환한다."""
+    if ntpath.splitdrive(path)[0] or '\\' in path:
+        return ntpath
+    return posixpath
 
 
 def get_folder_buffer_key(item_dict: dict[str, Any]) -> str:

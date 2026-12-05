@@ -8,6 +8,7 @@ from urllib.parse import quote, quote_plus
 
 from jinja2.sandbox import SandboxedEnvironment
 
+from ..domain.paths import get_path_module
 from ..utils import strip_wrapping_quotes
 from .conditions import ConditionEvaluator
 from .url import validate_destination_url
@@ -159,13 +160,7 @@ class TemplateRenderer:
         resolved_local = local_path if local_path is not None else (item_dict.get('local_path') or gds_path)
         resolved_local = validate_dispatch_path(resolved_local, allow_empty=True)
 
-        path_module = (
-            ntpath
-            if resolved_local and (
-                ntpath.splitdrive(resolved_local)[0] or '\\' in resolved_local
-            )
-            else posixpath
-        )
+        path_module = get_path_module(resolved_local)
         dirname = path_module.dirname(resolved_local) if resolved_local else ''
         basename = path_module.basename(resolved_local) if resolved_local else ''
         filename, ext = path_module.splitext(basename)

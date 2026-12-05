@@ -28,6 +28,7 @@ __all__ = [
     'send_http_request',
     'request_json',
     'join_url',
+    'get_header_value',
 ]
 SENSITIVE_HEADER_KEYS = {
     'authorization', 'proxy-authorization', 'www-authenticate',
@@ -39,6 +40,25 @@ SENSITIVE_KEY_PARTS = (
     'api_key', 'access-key', 'private-key', 'authorization', 'cookie',
     'credential', 'signature', 'jwt', 'session-id', 'sessionid',
 )
+
+
+def get_header_value(
+    headers: dict[str, Any] | None,
+    name: str,
+) -> str:
+    """헤더 이름을 대소문자 구분 없이 조회하고 비어 있지 않은 값을 반환한다."""
+    if not isinstance(headers, dict):
+        return ''
+    normalized_name = str(name or '').strip().casefold()
+    if not normalized_name:
+        return ''
+    for key, value in headers.items():
+        if str(key).strip().casefold() != normalized_name or value is None:
+            continue
+        normalized_value = str(value).strip()
+        if normalized_value:
+            return normalized_value
+    return ''
 
 
 def join_url(base_url: str, path: str) -> str:

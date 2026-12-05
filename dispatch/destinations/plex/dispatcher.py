@@ -1,18 +1,21 @@
 """Plex Media Server 웹 API를 직접 호출하는 Destination Dispatcher."""
 
 import json
-import ntpath
-import posixpath
 import time
 from typing import Any
 
 from ..base import BaseDispatcher
 from ...domain.metadata import normalize_event_metadata
+from ...domain.paths import get_path_module
 from ...config.destination import get_destination_connection
 from ...config.template import validate_dispatch_path
-from ...domain.paths import get_folder_buffer_key
 from ..request import prepare_step_request
-from ...transport.http import join_url, request_json, mask_sensitive_headers
+from ...transport.http import (
+    get_header_value,
+    join_url,
+    mask_sensitive_headers,
+    request_json,
+)
 from ..execution_log import (
     get_event_context,
     make_failure_log,
@@ -21,19 +24,10 @@ from ..execution_log import (
 )
 
 
-def _get_plex_token(headers: dict[str, Any]) -> str:
-    """요청 헤더에서 Plex 인증 토큰을 대소문자 구분 없이 찾는다."""
-    return next(
-        (str(value).strip() for key, value in headers.items()
-         if str(key).strip().lower() == 'x-plex-token' and str(value).strip()),
-        '',
-    )
-
-
 def _normalize_path(path: str) -> tuple[Any, str]:
     """POSIX 또는 Windows 경로를 해당 경로 규칙에 따라 정규화한다."""
     value = validate_dispatch_path(path)
-    path_module = ntpath if ntpath.splitdrive(value)[0] or '\\' in value else posixpath
+    path_module = get_path_module(value)
     return path_module, path_module.normcase(path_module.normpath(value))
 
 
@@ -190,7 +184,7 @@ class PlexDispatcher(BaseDispatcher):
                 headers=base_headers, timeout=timeout, verify_ssl=verify_ssl,
             )
             headers = lookup_request['headers']
-            if not _get_plex_token(headers):
+            if not get_header_value(headers, 'x-plex-token'):
                 raise ValueError(
                     'Plex 공통 Headers 템플릿에 X-Plex-Token을 입력하세요.'
                 )
@@ -211,7 +205,7 @@ class PlexDispatcher(BaseDispatcher):
                 protected_params=('path',),
             )
             headers = scan_request['headers']
-            if not _get_plex_token(headers):
+            if not get_header_value(headers, 'x-plex-token'):
                 raise ValueError(
                     'Plex 공통 Headers 템플릿에 X-Plex-Token을 입력하세요.'
                 )
@@ -255,25 +249,10 @@ class PlexDispatcher(BaseDispatcher):
         self, destination: dict[str, Any], events: list[dict[str, Any]],
         default_timeout: int = 60,
     ) -> list[dict[str, Any]]:
-        """버퍼링된 이벤트의 부모 폴더를 한 번만 스캔한다."""
-        if not events:
-            return []
-
-        folder_key = get_folder_buffer_key(events[0].get('item_data') or {})
-        if not folder_key or any(
-            get_folder_buffer_key(event.get('item_data') or {}) != folder_key
-            for event in events
-        ):
-            raise ValueError('Destination 배치 이벤트의 부모 폴더가 일치하지 않습니다.')
-
-        batch_item = dict(events[-1].get('item_data') or {})
-        batch_item['gds_path'] = folder_key
-        batch_item['scan_mode'] = 'BATCH'
-        result = self.execute(
-            destination, batch_item, events[-1].get('raw_data') or {},
-            default_timeout=default_timeout,
+        """같은 부모 폴더의 버퍼링 이벤트를 한 번 스캔한다."""
+        return self._execute_parent_folder_batch(
+            destination, events, default_timeout,
         )
-        return [dict(result) for _ in events]
 
     def preview(
         self, destination: dict[str, Any], item: dict[str, Any],
@@ -302,8 +281,9 @@ class PlexDispatcher(BaseDispatcher):
             verify_ssl=bool(destination.get('verify_ssl', True)),
             protected_params=('path',),
         )
-        if not _get_plex_token(lookup_request['headers']) or not _get_plex_token(
-            scan_request['headers']
+        if (
+            not get_header_value(lookup_request['headers'], 'x-plex-token')
+            or not get_header_value(scan_request['headers'], 'x-plex-token')
         ):
             raise ValueError(
                 'Plex 공통 Headers 템플릿에 X-Plex-Token을 입력하세요.'

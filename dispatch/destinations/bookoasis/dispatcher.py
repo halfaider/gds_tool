@@ -1,13 +1,12 @@
 """사용자 지정 라이브러리 매핑과 웹훅 토큰으로 BookOasis 스캔을 실행한다."""
 
-import ntpath
 import posixpath
 import time
 from typing import Any
 
 from ..base import BaseDispatcher
-from ...domain.paths import get_folder_buffer_key
 from ...domain.metadata import normalize_event_metadata
+from ...domain.paths import get_path_module
 from ...config.destination import get_destination_connection
 from ...config.template import validate_dispatch_path
 from ..request import prepare_step_request
@@ -79,11 +78,7 @@ def _get_scan_folder_path(
     target_path = validate_dispatch_path(
         str(local_path or '').rstrip('/\\'),
     )
-    path_module = (
-        ntpath
-        if ntpath.splitdrive(target_path)[0] or '\\' in target_path
-        else posixpath
-    )
+    path_module = get_path_module(target_path)
     if is_folder is None:
         raise ValueError(
             'BookOasis 스캔 대상의 is_folder 정보가 없어 요청을 중단합니다.'
@@ -205,6 +200,7 @@ class BookOasisDispatcher(BaseDispatcher):
         self, destination: dict[str, Any], events: list[dict[str, Any]],
         default_timeout: int = 10,
     ) -> list[dict[str, Any]]:
+        """이벤트별 is_folder를 검증한 뒤 부모 폴더 단위로 실행한다."""
         if not events:
             return []
         for event in events:
@@ -216,22 +212,9 @@ class BookOasisDispatcher(BaseDispatcher):
                     'BookOasis 배치 이벤트에 is_folder 정보가 없어 스캔 요청을 중단합니다.'
                 )
 
-        folder_key = get_folder_buffer_key(events[0].get('item_data') or {})
-        if not folder_key or any(
-            get_folder_buffer_key(event.get('item_data') or {}) != folder_key
-            for event in events
-        ):
-            raise ValueError('BookOasis 배치 이벤트의 부모 폴더가 일치하지 않습니다.')
-        batch_item = dict(events[-1].get('item_data') or {})
-        batch_item['gds_path'] = folder_key
-        batch_item['scan_mode'] = 'BATCH'
-        result = dispatch_bookoasis(
-            destination,
-            batch_item,
-            events[-1].get('raw_data') or {},
-            default_timeout=default_timeout,
+        return self._execute_parent_folder_batch(
+            destination, events, default_timeout,
         )
-        return [dict(result) for _ in events]
 
     def preview(
         self, destination: dict[str, Any], item: dict[str, Any],

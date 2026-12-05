@@ -1,13 +1,18 @@
 """Shyni 섹션 조회 및 Plex 호환 새로 고침 Destination Dispatcher."""
 
-import ntpath
-import posixpath
 import time
 from typing import Any
 
 from ..base import BaseDispatcher
-from ...transport.http import format_dispatch_error, join_url, mask_sensitive_text, request_json
+from ...transport.http import (
+    format_dispatch_error,
+    get_header_value,
+    join_url,
+    mask_sensitive_text,
+    request_json,
+)
 from ...config.destination import get_destination_connection
+from ...domain.paths import get_path_module
 from ..request import prepare_step_request
 from ..execution_log import (
     get_event_context,
@@ -15,6 +20,19 @@ from ..execution_log import (
     make_request_log,
     update_request_log,
 )
+
+
+def _get_refresh_target(local_path: str, scan_mode: str) -> tuple[str, str]:
+    """Shyni 스캔 모드에 맞는 경로와 refresh 모드를 반환한다."""
+    if not local_path:
+        raise ValueError('Shyni 스캔 경로가 비어 있습니다.')
+
+    path_module = get_path_module(local_path)
+    if scan_mode == 'REMOVE_FILE':
+        return path_module.dirname(local_path) or path_module.sep, 'remove'
+    if scan_mode == 'REMOVE_FOLDER':
+        return local_path, 'remove'
+    return local_path, 'add'
 
 
 def _extract_section_id(data: dict[str, Any]) -> Any:
@@ -65,23 +83,10 @@ class ShyniDispatcher(BaseDispatcher):
             if context.get('path_error'):
                 raise ValueError(context['path_error'])
             local_path = str(context.get('local_path') or '')
-            if not local_path:
-                raise ValueError('Shyni 스캔 경로가 비어 있습니다.')
             scan_mode = str(item.get('scan_mode') or 'ADD').upper()
-            path_module = (
-                ntpath
-                if ntpath.splitdrive(local_path)[0] or '\\' in local_path
-                else posixpath
+            target_path, refresh_mode = _get_refresh_target(
+                local_path, scan_mode,
             )
-            if scan_mode == 'REMOVE_FILE':
-                target_path = path_module.dirname(local_path) or path_module.sep
-                refresh_mode = 'remove'
-            elif scan_mode == 'REMOVE_FOLDER':
-                target_path = local_path
-                refresh_mode = 'remove'
-            else:
-                target_path = local_path
-                refresh_mode = 'add'
 
             section_url = join_url(base_url, '/compat/section_by_path')
             lookup_request = prepare_step_request(
@@ -91,10 +96,7 @@ class ShyniDispatcher(BaseDispatcher):
                 protected_params=('path',),
             )
             headers = lookup_request['headers']
-            if not any(
-                str(key).lower() == 'x-plex-token' and str(value).strip()
-                for key, value in headers.items()
-            ):
+            if not get_header_value(headers, 'x-plex-token'):
                 raise ValueError('Shyni 공통 Headers에 X-Plex-Token을 입력하세요.')
             lookup_params = lookup_request['params']
             status_code, section_data, response_text, response_headers = request_json(
@@ -171,20 +173,9 @@ class ShyniDispatcher(BaseDispatcher):
             raise ValueError(context['path_error'])
         local_path = str(context.get('local_path') or '')
         scan_mode = str(item.get('scan_mode') or 'ADD').upper()
-        path_module = (
-            ntpath
-            if ntpath.splitdrive(local_path)[0] or '\\' in local_path
-            else posixpath
+        target_path, refresh_mode = _get_refresh_target(
+            local_path, scan_mode,
         )
-        if scan_mode == 'REMOVE_FILE':
-            target_path = path_module.dirname(local_path) or path_module.sep
-            refresh_mode = 'remove'
-        elif scan_mode == 'REMOVE_FOLDER':
-            target_path = local_path
-            refresh_mode = 'remove'
-        else:
-            target_path = local_path
-            refresh_mode = 'add'
         result = {
             'section_lookup': {
                 'method': 'GET',

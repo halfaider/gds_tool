@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from ..config.template import TemplateRenderer
+from ..domain.paths import get_folder_buffer_key
 from ..domain.queue import DispatchQueuePolicy
 from ..policies.rate_limit import (
     RETRYABLE_STATUS_CODES,
@@ -65,6 +66,34 @@ class BaseDispatcher(ABC):
             )
             for event in events
         ]
+
+    def _execute_parent_folder_batch(
+        self,
+        destination: dict[str, Any],
+        events: list[dict[str, Any]],
+        default_timeout: int,
+    ) -> list[dict[str, Any]]:
+        """같은 부모 폴더의 이벤트를 하나의 스캔으로 실행한다."""
+        if not events:
+            return []
+
+        folder_key = get_folder_buffer_key(events[0].get('item_data') or {})
+        if not folder_key or any(
+            get_folder_buffer_key(event.get('item_data') or {}) != folder_key
+            for event in events
+        ):
+            raise ValueError('Destination 배치 이벤트의 부모 폴더가 일치하지 않습니다.')
+
+        batch_item = dict(events[-1].get('item_data') or {})
+        batch_item['gds_path'] = folder_key
+        batch_item['scan_mode'] = 'BATCH'
+        result = self.execute(
+            destination,
+            batch_item,
+            events[-1].get('raw_data') or {},
+            default_timeout=default_timeout,
+        )
+        return [dict(result) for _ in events]
 
     def get_pre_execution_wait_seconds(
         self,

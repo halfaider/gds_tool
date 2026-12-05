@@ -6,10 +6,15 @@ from typing import Any
 import requests
 
 from ..base import BaseDispatcher
-from ...transport.http import format_dispatch_error, join_url, mask_sensitive_text, request_json
+from ...transport.http import (
+    format_dispatch_error,
+    get_header_value,
+    join_url,
+    mask_sensitive_text,
+    request_json,
+)
 from ...config.destination import get_destination_connection
 from ...config.template import validate_dispatch_path
-from ...domain.paths import get_folder_buffer_key
 from ..request import prepare_step_request
 from ..execution_log import (
     get_event_context,
@@ -64,14 +69,7 @@ class KavitaDispatcher(BaseDispatcher):
                 protected_headers=('content-type',),
             )
             auth_headers = auth_request['headers']
-            api_key = next(
-                (
-                    str(value).strip()
-                    for key, value in auth_headers.items()
-                    if str(key).lower() == 'x-api-key' and str(value).strip()
-                ),
-                '',
-            )
+            api_key = get_header_value(auth_headers, 'x-api-key')
             if not api_key:
                 raise ValueError('Kavita Headers에 x-api-key를 입력하세요.')
             headers = auth_headers
@@ -160,25 +158,10 @@ class KavitaDispatcher(BaseDispatcher):
         self, destination: dict[str, Any], events: list[dict[str, Any]],
         default_timeout: int = 10,
     ) -> list[dict[str, Any]]:
-        """버퍼링된 이벤트의 부모 폴더를 한 번만 스캔한다."""
-        if not events:
-            return []
-
-        folder_key = get_folder_buffer_key(events[0].get('item_data') or {})
-        if not folder_key or any(
-            get_folder_buffer_key(event.get('item_data') or {}) != folder_key
-            for event in events
-        ):
-            raise ValueError('Destination 배치 이벤트의 부모 폴더가 일치하지 않습니다.')
-
-        batch_item = dict(events[-1].get('item_data') or {})
-        batch_item['gds_path'] = folder_key
-        batch_item['scan_mode'] = 'BATCH'
-        result = self.execute(
-            destination, batch_item, events[-1].get('raw_data') or {},
-            default_timeout=default_timeout,
+        """같은 부모 폴더의 버퍼링 이벤트를 한 번 스캔한다."""
+        return self._execute_parent_folder_batch(
+            destination, events, default_timeout,
         )
-        return [dict(result) for _ in events]
 
     def preview(
         self, destination: dict[str, Any], item: dict[str, Any],
