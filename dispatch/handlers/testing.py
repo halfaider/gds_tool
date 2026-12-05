@@ -50,7 +50,7 @@ class DispatchTestingHandlerMixin:
                 arg1, label='Destination 테스트 데이터',
             )
         except ValueError as exc:
-            return {'ret': 'error', 'msg': str(exc)}
+            return {'ret': 'warning', 'msg': str(exc)}
         DispatchTestingHandlerMixin._save_dispatch_inject_state(
             payload.get('state'),
         )
@@ -79,7 +79,7 @@ class DispatchTestingHandlerMixin:
                 save_log=False,
             )
         except Exception as exc:
-            return {'ret': 'error', 'msg': str(exc)}
+            return {'ret': 'danger', 'msg': str(exc)}
         if result is not None:
             result.pop('context_data', None)
         return {'ret': 'success', 'data': result}
@@ -90,7 +90,7 @@ class DispatchTestingHandlerMixin:
     ) -> dict[str, Any] | None:
         """수동 데이터 주입 테스트의 마지막 입력 상태를 반환한다."""
         if arg1 != 'get':
-            return {'ret': 'error', 'msg': '지원하지 않는 수동 주입 상태 명령입니다.'}
+            return {'ret': 'warning', 'msg': '지원하지 않는 수동 주입 상태 명령입니다.'}
         with F.app.app_context():
             raw_state = P.ModelSetting.get('fp_dispatch_inject_state') or '{}'
         try:
@@ -110,7 +110,7 @@ class DispatchTestingHandlerMixin:
         try:
             payload = parse_json_object(arg1, label='수동 주입 데이터')
         except ValueError as exc:
-            return {'ret': 'error', 'msg': str(exc)}
+            return {'ret': 'warning', 'msg': str(exc)}
         DispatchTestingHandlerMixin._save_dispatch_inject_state(
             payload.get('state'),
         )
@@ -123,12 +123,12 @@ class DispatchTestingHandlerMixin:
                 raw_data = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
             except json.JSONDecodeError:
                 return {
-                    'ret': 'error',
+                    'ret': 'warning',
                     'msg': 'Raw Discord 데이터의 JSON 문법이 올바르지 않습니다.',
                 }
             if not isinstance(raw_data, dict):
                 return {
-                    'ret': 'error',
+                    'ret': 'warning',
                     'msg': 'Raw Discord 데이터는 JSON 객체여야 합니다.',
                 }
             channel = raw_data.get('ch', '')
@@ -136,14 +136,14 @@ class DispatchTestingHandlerMixin:
                 'bot_gds_vod', 'bot_gds_movie', 'bot_gds_av', 'bot_gds_user',
             ):
                 return {
-                    'ret': 'error',
+                    'ret': 'warning',
                     'msg': '지원하지 않는 Discord 채널입니다.',
                 }
             message = raw_data.get('msg') or {}
             message_data = message.get('data') if isinstance(message, dict) else None
             if not isinstance(message_data, dict):
                 return {
-                    'ret': 'error',
+                    'ret': 'warning',
                     'msg': 'Discord 메시지 데이터가 없습니다.',
                 }
 
@@ -151,7 +151,7 @@ class DispatchTestingHandlerMixin:
                 db_item = ModelFPItem.process_discord_data(raw_data)
                 if db_item is None:
                     return {
-                        'ret': 'error',
+                        'ret': 'warning',
                         'msg': 'Discord 이벤트를 처리할 수 없습니다.',
                     }
                 db_item.dispatch_status = 'PENDING'
@@ -230,7 +230,7 @@ class DispatchTestingHandlerMixin:
         except Exception:
             P.logger.exception('수동 Dispatch 접수 실패')
             return {
-                'ret': 'error',
+                'ret': 'danger',
                 'mode': 'live',
                 'dispatched_ids': [],
                 'msg': 'Dispatch 접수 중 오류가 발생했습니다. 서버 로그를 확인하세요.',
@@ -247,7 +247,7 @@ class DispatchTestingHandlerMixin:
 
         if result.failed_group_ids:
             return {
-                'ret': 'error',
+                'ret': 'danger',
                 'mode': 'live',
                 'dispatched_ids': dispatched_ids,
                 'failed_ids': list(result.failed_group_ids),

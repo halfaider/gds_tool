@@ -78,7 +78,7 @@ class DispatchHistoryHandlerMixin:
                     arg2, label='GDS 변경 이력 검색 상태',
                 )
             except ValueError as exc:
-                return {'ret': 'error', 'msg': str(exc)}
+                return {'ret': 'warning', 'msg': str(exc)}
             try:
                 state = {
                     'page': str(max(1, min(1000000, int(payload.get('page') or 1)))),
@@ -91,7 +91,7 @@ class DispatchHistoryHandlerMixin:
                 }
             except (TypeError, ValueError):
                 return {
-                    'ret': 'error',
+                    'ret': 'warning',
                     'msg': 'GDS 변경 이력 검색 상태가 올바르지 않습니다.',
                 }
             if state['per_page'] not in ('10', '20', '50', '100'):
@@ -111,7 +111,7 @@ class DispatchHistoryHandlerMixin:
             return {'ret': 'success', 'state': state}
 
         return {
-            'ret': 'error',
+            'ret': 'warning',
             'msg': '지원하지 않는 Destination 이력 상태 명령입니다.',
         }
 
@@ -134,7 +134,7 @@ class DispatchHistoryHandlerMixin:
                 arg3, label='GDS 변경 이력 조회 필터',
             )
         except ValueError as exc:
-            return {'ret': 'error', 'msg': str(exc)}
+            return {'ret': 'warning', 'msg': str(exc)}
         new_item_ids = set()
         if page == 1 and filter_opt.get('order', 'desc') == 'desc':
             raw_new_item_ids = filter_opt.get('new_item_ids', [])
@@ -279,13 +279,13 @@ class DispatchHistoryHandlerMixin:
             event_id = int(arg1)
         except (TypeError, ValueError):
             return {
-                'ret': 'error',
+                'ret': 'warning',
                 'msg': 'GDS 변경 이벤트 ID가 올바르지 않습니다.',
             }
         with F.app.app_context():
             item = ModelFPItem.get_by_id(event_id)
             if item is None or item.dispatch_status == 'DELETED':
-                return {'ret': 'error', 'msg': 'GDS 변경 이력을 찾을 수 없습니다.'}
+                return {'ret': 'warning', 'msg': 'GDS 변경 이력을 찾을 수 없습니다.'}
             jobs = db.session.query(ModelFPDispatchJob).filter(
                 ModelFPDispatchJob.fp_item_id == event_id
             ).order_by(ModelFPDispatchJob.id).all()

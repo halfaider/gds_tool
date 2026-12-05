@@ -184,7 +184,7 @@ def _retry_dispatch_event(event_id: int) -> dict[str, Any]:
             f'{len(failed_groups)}개 그룹의 재실행 등록에 실패했습니다.'
         )
     elif not queued_groups:
-        status = 'failed'
+        status = 'skipped'
         message = '재실행할 수 있는 활성 Destination 그룹이 없습니다.'
     else:
         status = 'success'
@@ -206,11 +206,11 @@ def _single_event_retry_response(result: dict[str, Any]) -> dict[str, Any]:
     status_to_ret = {
         'success': 'success',
         'skipped': 'warning',
-        'partial': 'error',
-        'failed': 'error',
+        'partial': 'warning',
+        'failed': 'danger',
     }
     return {
-        'ret': status_to_ret.get(result['status'], 'error'),
+        'ret': status_to_ret.get(result['status'], 'danger'),
         'msg': result['msg'],
     }
 
@@ -226,7 +226,7 @@ class DispatchRetryHandlerMixin:
         try:
             event_id = int(arg1)
         except (TypeError, ValueError):
-            return {'ret': 'error', 'msg': 'GDS 변경 이벤트 ID가 올바르지 않습니다.'}
+            return {'ret': 'warning', 'msg': 'GDS 변경 이벤트 ID가 올바르지 않습니다.'}
 
         return _single_event_retry_response(_retry_dispatch_event(event_id))
 
@@ -241,7 +241,7 @@ class DispatchRetryHandlerMixin:
             )
             event_ids = _parse_bulk_event_ids(payload.get('event_ids'))
         except ValueError as exc:
-            return {'ret': 'error', 'msg': str(exc)}
+            return {'ret': 'warning', 'msg': str(exc)}
 
         results = []
         for event_id in event_ids:
@@ -267,7 +267,7 @@ class DispatchRetryHandlerMixin:
             for status in ('success', 'skipped', 'partial', 'failed')
         }
         if counts['failed'] and not counts['success'] and not counts['partial']:
-            response_status = 'error'
+            response_status = 'danger'
         elif counts['partial'] or counts['failed'] or counts['skipped']:
             response_status = 'warning'
         else:
@@ -301,13 +301,13 @@ class DispatchRetryHandlerMixin:
                 arg1, label='Destination 단계 재시도 데이터',
             )
         except ValueError as exc:
-            return {'ret': 'error', 'msg': str(exc)}
+            return {'ret': 'warning', 'msg': str(exc)}
         try:
             event_id = int(payload.get('event_id'))
             group_id = int(payload.get('group_id'))
             destination_id = int(payload.get('destination_id'))
         except (TypeError, ValueError, OverflowError):
-            return {'ret': 'error', 'msg': '이벤트 또는 Destination 식별자가 올바르지 않습니다.'}
+            return {'ret': 'warning', 'msg': '이벤트 또는 Destination 식별자가 올바르지 않습니다.'}
 
         try:
             with F.app.app_context():
@@ -317,7 +317,7 @@ class DispatchRetryHandlerMixin:
                 ).with_for_update().first()
                 if item is None or item.dispatch_status == 'DELETED':
                     db.session.rollback()
-                    return {'ret': 'error', 'msg': 'GDS 변경 이력을 찾을 수 없습니다.'}
+                    return {'ret': 'warning', 'msg': 'GDS 변경 이력을 찾을 수 없습니다.'}
 
                 active_job = db.session.query(ModelFPDispatchJob.id).filter(
                     ModelFPDispatchJob.fp_item_id == event_id,
@@ -327,7 +327,7 @@ class DispatchRetryHandlerMixin:
                 if active_job:
                     db.session.rollback()
                     return {
-                        'ret': 'error',
+                        'ret': 'warning',
                         'msg': '해당 그룹에 대기 중이거나 실행 중인 작업이 있습니다.',
                     }
 
@@ -337,7 +337,7 @@ class DispatchRetryHandlerMixin:
                 if destination is None or destination.group_id != group_id:
                     db.session.rollback()
                     return {
-                        'ret': 'error',
+                        'ret': 'warning',
                         'msg': '선택한 Destination이 해당 그룹에 존재하지 않습니다.',
                     }
 
@@ -359,7 +359,7 @@ class DispatchRetryHandlerMixin:
                 if start_index is None:
                     db.session.rollback()
                     return {
-                        'ret': 'error',
+                        'ret': 'warning',
                         'msg': '그룹에서 재실행할 단계를 찾을 수 없습니다.',
                     }
 
@@ -388,7 +388,7 @@ class DispatchRetryHandlerMixin:
                 if not persisted:
                     db.session.rollback()
                     return {
-                        'ret': 'error',
+                        'ret': 'danger',
                         'msg': 'Destination 재실행 작업 등록에 실패했습니다.',
                     }
 
@@ -418,7 +418,7 @@ class DispatchRetryHandlerMixin:
                 event_id, group_id, destination_id,
             )
             return {
-                'ret': 'error',
+                'ret': 'danger',
                 'msg': 'Destination 재실행 작업 등록 중 데이터베이스 오류가 발생했습니다.',
             }
 
@@ -430,7 +430,7 @@ class DispatchRetryHandlerMixin:
         try:
             log_id = int(arg1)
         except (TypeError, ValueError):
-            return {'ret': 'error', 'msg': '로그 ID가 올바르지 않습니다.'}
+            return {'ret': 'warning', 'msg': '로그 ID가 올바르지 않습니다.'}
 
         dedupe_key = f'dispatch-log-retry:{log_id}'
         fp_item_id = None
@@ -442,7 +442,7 @@ class DispatchRetryHandlerMixin:
                 ).with_for_update().first()
                 if log_item is None:
                     db.session.rollback()
-                    return {'ret': 'error', 'msg': '로그를 찾을 수 없습니다.'}
+                    return {'ret': 'warning', 'msg': '로그를 찾을 수 없습니다.'}
 
                 destination_id = log_item.destination_id
                 destination_item = db.session.query(ModelFPDestination).filter(
@@ -450,10 +450,10 @@ class DispatchRetryHandlerMixin:
                 ).first()
                 if destination_item is None:
                     db.session.rollback()
-                    return {'ret': 'error', 'msg': 'Destination 단계를 찾을 수 없습니다.'}
+                    return {'ret': 'warning', 'msg': 'Destination 단계를 찾을 수 없습니다.'}
                 if destination_item.group_id is None:
                     db.session.rollback()
-                    return {'ret': 'error', 'msg': '그룹에 속하지 않은 Destination 단계입니다.'}
+                    return {'ret': 'warning', 'msg': '그룹에 속하지 않은 Destination 단계입니다.'}
 
                 context_data = log_item.context_data
                 fp_item_id = log_item.fp_item_id
@@ -466,7 +466,7 @@ class DispatchRetryHandlerMixin:
                     if fp_item is None:
                         db.session.rollback()
                         return {
-                            'ret': 'error',
+                            'ret': 'warning',
                             'msg': '연결된 GDS 변경 이벤트가 없어 재실행할 수 없습니다.',
                         }
 
@@ -491,7 +491,7 @@ class DispatchRetryHandlerMixin:
                 else:
                     db.session.rollback()
                     return {
-                        'ret': 'error',
+                        'ret': 'warning',
                         'msg': '이 로그에는 재실행에 필요한 이벤트 스냅샷이 없습니다.',
                     }
 
@@ -504,7 +504,7 @@ class DispatchRetryHandlerMixin:
                 if existing_retry:
                     db.session.rollback()
                     return {
-                        'ret': 'error',
+                        'ret': 'warning',
                         'msg': '이 로그는 이미 재실행에 사용되었습니다. 가장 최근 실행 이력에서 다시 시도하세요.',
                     }
 
@@ -519,7 +519,7 @@ class DispatchRetryHandlerMixin:
                     if active_query.first():
                         db.session.rollback()
                         return {
-                            'ret': 'error',
+                            'ret': 'warning',
                             'msg': '같은 이벤트의 해당 그룹에 대기 중이거나 실행 중인 작업이 있습니다.',
                         }
                 else:
@@ -535,7 +535,7 @@ class DispatchRetryHandlerMixin:
                     ):
                         db.session.rollback()
                         return {
-                            'ret': 'error',
+                            'ret': 'warning',
                             'msg': '같은 수동 이벤트의 해당 그룹에 대기 중이거나 실행 중인 작업이 있습니다.',
                         }
 
@@ -555,7 +555,7 @@ class DispatchRetryHandlerMixin:
                 if start_index is None:
                     db.session.rollback()
                     return {
-                        'ret': 'error',
+                        'ret': 'warning',
                         'msg': '그룹에서 재실행할 단계를 찾을 수 없습니다.',
                     }
                 failure_steps = [
@@ -580,7 +580,7 @@ class DispatchRetryHandlerMixin:
                 if not persisted:
                     db.session.rollback()
                     return {
-                        'ret': 'error',
+                        'ret': 'danger',
                         'msg': 'DB 작업 대기열에 재실행 작업을 등록하지 못했습니다. 실패 이력을 확인하세요.',
                     }
                 db.session.commit()
@@ -604,6 +604,6 @@ class DispatchRetryHandlerMixin:
                 log_id,
             )
             return {
-                'ret': 'error',
+                'ret': 'danger',
                 'msg': '실행 이력 재실행 작업 등록 중 데이터베이스 오류가 발생했습니다.',
             }
