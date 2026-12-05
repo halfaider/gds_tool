@@ -15,6 +15,8 @@ var current_log_page = 1;
 var current_log_total_pages = 1;
 var current_log_list = [];
 var dispatch_log_overflow_item_ids = {};
+var selected_dispatch_event_ids = {};
+var dispatch_event_bulk_retry_in_progress = false;
 
 var dispatch_log_socket = null;
 var dispatch_log_list_request_id = 0;

@@ -86,7 +86,7 @@ class BaseDispatcher(ABC):
 
         batch_item = dict(events[-1].get('item_data') or {})
         batch_item['gds_path'] = folder_key
-        batch_item['scan_mode'] = 'BATCH'
+        batch_item['_dispatch_is_batch'] = True
         result = self.execute(
             destination,
             batch_item,

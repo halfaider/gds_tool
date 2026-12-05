@@ -166,6 +166,7 @@ class TemplateRenderer:
         filename, ext = path_module.splitext(basename)
 
         item_ctx = dict(item_dict)
+        item_ctx.pop('_dispatch_is_batch', None)
         item_ctx['local_path'] = resolved_local
 
         return {

@@ -41,6 +41,7 @@ class FPDispatchHandler(
         'dispatch_log_list': '_handle_dispatch_log_list',
         'dispatch_event_detail': '_handle_dispatch_event_detail',
         'dispatch_event_retry': '_handle_dispatch_event_retry',
+        'dispatch_event_retry_bulk': '_handle_dispatch_event_retry_bulk',
         'dispatch_event_action_retry': '_handle_dispatch_event_action_retry',
         'dispatch_log_retry': '_handle_dispatch_log_retry',
     }

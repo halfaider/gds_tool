@@ -225,6 +225,7 @@
       <input type="checkbox" id="dispatch_log_live_refresh" data-size="xs" checked>
     </div>
     <button type="button" id="dispatch_log_collapse_all_btn" class="btn btn-sm btn-outline-secondary mr-2">상세 접기</button>
+    <button type="button" id="dispatch_log_bulk_retry_btn" class="btn btn-sm btn-outline-warning mr-2" disabled>선택 재실행</button>
     <button type="button" class="btn btn-sm btn-primary log-prev-btn">이전</button>
     <div class="input-group input-group-sm mx-2" style="width:140px;">
       <input type="number" class="form-control log-page-input" min="1" max="1" value="1" aria-label="현재 페이지">
@@ -237,10 +238,17 @@
   </div>
 </div>
 
+<div class="mb-2">
+  <strong id="dispatch_log_selected_count" class="small">0개 선택</strong>
+</div>
+
 <div class="table-responsive">
   <table class="table table-sm table-hover" style="width:100%; table-layout:auto;">
     <thead>
       <tr>
+        <th class="text-center" style="width:36px;">
+          <input type="checkbox" id="dispatch_log_select_page" aria-label="현재 페이지 전체 선택" title="현재 페이지 전체 선택">
+        </th>
         <th class="text-right text-nowrap">이벤트 ID</th>
         <th class="text-center text-nowrap">시각</th>
         <th class="text-nowrap">분류</th>

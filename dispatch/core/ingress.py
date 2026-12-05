@@ -1,10 +1,12 @@
 """Dispatch 이벤트 접수와 수동 실행 시뮬레이션."""
 
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
+from flask import has_app_context
 from ...model import ModelFPItem
 from ..persistence.models import ModelFPDestination, ModelFPDispatchGroup
 from ..persistence.transaction import begin_write_transaction
@@ -21,23 +23,30 @@ def find_matching_dispatch_groups(
     item_dict: dict[str, Any], raw_data: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """그룹 조건을 평가하고 활성화된 내부 단계를 등록 순서대로 반환한다."""
-    with F.app.app_context():
-        groups = ModelFPDispatchGroup.get_enabled_list()
+    app_context = nullcontext() if has_app_context() else F.app.app_context()
+    with app_context:
+        groups = db.session.query(ModelFPDispatchGroup).filter(
+            ModelFPDispatchGroup.enabled == True
+        ).order_by(ModelFPDispatchGroup.id).all()
         group_dicts = [item.as_dict() for item in groups]
         steps_by_group = {
             item.id: [
                 step.as_dict()
-                for step in ModelFPDestination.get_by_group(
-                    item.id, enabled_only=True,
-                )
+                for step in db.session.query(ModelFPDestination).filter(
+                    ModelFPDestination.group_id == item.id,
+                    ModelFPDestination.enabled == True,
+                ).order_by(
+                    ModelFPDestination.sort_order,
+                    ModelFPDestination.id,
+                ).all()
             ]
             for item in groups
         }
 
-    context = ConditionEvaluator.extract_context_fields(item_dict, raw_data)
+    context_fields = ConditionEvaluator.extract_context_fields(item_dict, raw_data)
     matched = []
     for group_item in group_dicts:
-        if not ConditionEvaluator.evaluate(group_item.get('conditions'), context):
+        if not ConditionEvaluator.evaluate(group_item.get('conditions'), context_fields):
             continue
         steps = steps_by_group.get(group_item['id']) or []
         if steps:

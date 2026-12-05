@@ -47,13 +47,7 @@ class HttpDispatcher(BaseDispatcher):
             folder_key,
             path_rules=destination.get('path_rules'),
         )
-        scan_modes = {
-            str((event.get('item_data') or {}).get('scan_mode') or 'ADD').upper()
-            for event in events
-        }
-        batch_item['scan_mode'] = (
-            next(iter(scan_modes)) if len(scan_modes) == 1 else 'BATCH'
-        )
+        batch_item['_dispatch_is_batch'] = True
 
         batch_events = []
         for event in events:

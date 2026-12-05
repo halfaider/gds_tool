@@ -38,6 +38,7 @@ def execute_http_request(
     rendered = None
 
     item_snapshot = dict(item_dict or {})
+    item_snapshot.pop('_dispatch_is_batch', None)
     raw_snapshot = (
         raw_data
         if isinstance(raw_data, dict)
@@ -212,7 +213,7 @@ def execute_http_request(
                     )
                     log_data['retry_after'] = retry_after
                     logger.debug(
-                        'Dispatch retry delay selected: source=%s wait=%.3fs candidates=%s',
+                        'Dispatch response retry delay extracted: source=%s wait=%.3fs candidates=%s',
                         retry_source, retry_after, retry_candidates,
                     )
         finally:

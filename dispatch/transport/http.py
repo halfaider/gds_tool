@@ -499,8 +499,12 @@ def extract_retry_after_details(
     headers = {str(k).lower(): str(v) for k, v in (getattr(resp, 'headers', None) or {}).items()}
     candidates: dict[str, Any] = {}
     parsed: list[tuple[str, float]] = []
+    shared_rate_limit = (
+        getattr(resp, 'status_code', None) == 429
+        and headers.get('x-ratelimit-scope', '').lower() == 'shared'
+    )
 
-    # 모든 후보를 수집해 우선순위에 따라 선택하되, 디버그 로그에는 비교값을 남긴다.
+    # 공유 리소스 429는 일반 버킷의 Reset 값이 재시도 시점을 나타내지 않는다.
     retry_after_hdr = headers.get('retry-after')
     if retry_after_hdr:
         candidates['retry_after_header'] = retry_after_hdr
@@ -519,14 +523,18 @@ def extract_retry_after_details(
         if raw_value is not None:
             candidates[key] = raw_value
         sec = parse_float(raw_value)
-        if sec is not None:
+        if sec is not None and not shared_rate_limit:
             parsed.append((key, sec))
 
     reset_raw = headers.get('x-ratelimit-reset')
     if reset_raw is not None:
         candidates['x-ratelimit-reset'] = reset_raw
     reset_ts = parse_float(reset_raw)
-    if reset_ts is not None and reset_ts > 1_000_000_000:
+    if (
+        reset_ts is not None
+        and reset_ts > 1_000_000_000
+        and not shared_rate_limit
+    ):
         parsed.append(('x-ratelimit-reset', reset_ts - time.time()))
 
     try:

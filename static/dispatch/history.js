@@ -13,6 +13,40 @@ function get_log_filter_state(page) {
   };
 }
 
+function update_dispatch_event_selection_ui() {
+  var visibleIds = {};
+  current_log_list.forEach(function(item) {
+    visibleIds[String(item.id)] = true;
+  });
+  Object.keys(selected_dispatch_event_ids).forEach(function(eventId) {
+    if (!visibleIds[eventId]) delete selected_dispatch_event_ids[eventId];
+  });
+
+  var selectedCount = 0;
+  current_log_list.forEach(function(item) {
+    if (selected_dispatch_event_ids[String(item.id)]) selectedCount += 1;
+  });
+
+  $('#log_list_tbody .event-select-checkbox').each(function() {
+    var eventId = String($(this).data('event-id'));
+    $(this)
+      .prop('checked', !!selected_dispatch_event_ids[eventId])
+      .prop('disabled', dispatch_event_bulk_retry_in_progress);
+  });
+
+  var allSelected = current_log_list.length > 0 &&
+    selectedCount === current_log_list.length;
+  $('#dispatch_log_select_page')
+    .prop('checked', allSelected)
+    .prop('indeterminate', selectedCount > 0 && !allSelected)
+    .prop('disabled', dispatch_event_bulk_retry_in_progress);
+  $('#dispatch_log_selected_count').text(selectedCount + '개 선택');
+  $('#dispatch_log_bulk_retry_btn').prop(
+    'disabled',
+    selectedCount === 0 || dispatch_event_bulk_retry_in_progress
+  );
+}
+
 function load_log_state() {
   globalSendCommandPage('dispatch_log_state', 'get', null, null, function(ret){
     if (ret.ret !== 'success') return;
@@ -31,6 +65,10 @@ function load_logs(page, options) {
   options = options || {};
   if (!options.preserveNewItems) {
     dispatch_log_overflow_item_ids = {};
+  }
+  if (!options.preserveSelection) {
+    selected_dispatch_event_ids = {};
+    update_dispatch_event_selection_ui();
   }
   var requestId = ++dispatch_log_list_request_id;
   current_log_page = Math.max(1, parseInt(page || 1, 10) || 1);
@@ -77,6 +115,7 @@ function load_logs(page, options) {
         } else {
           render_log_table();
         }
+        update_dispatch_event_selection_ui();
         $('.log-total-info').text('총 ' + total + '개 이벤트');
         $('.log-page-input')
           .val(current_log_page)
@@ -188,6 +227,7 @@ function schedule_dispatch_log_refresh() {
     load_logs(current_log_page, {
       preserveScroll: true,
       preserveNewItems: true,
+      preserveSelection: true,
       skipStateSave: true,
       deferIfBusy: true,
       onComplete: function(deferred) {
@@ -451,6 +491,7 @@ function render_log_row(item) {
     '<span class="d-block">' + escapeHtml(createdTimeParts[1] || '-') + '</span>' +
     '<span class="d-block">' + escapeHtml(createdTimeParts[0] || '-') + '</span>';
   var html = '<tr class="event-log-row" data-event-id="' + item.id + '">';
+  html += '<td class="text-center"><input type="checkbox" class="event-select-checkbox" data-event-id="' + item.id + '" aria-label="이벤트 #' + item.id + ' 선택"></td>';
   html += '<td class="text-right text-nowrap">' + item.id + '</td>';
   html += '<td class="text-center text-nowrap">' + createdTimeHtml + '</td>';
   html += '<td class="text-nowrap">' + escapeHtml(item.mode || '-') + '</td>';
@@ -482,7 +523,7 @@ function render_log_table() {
 
   var html = current_log_list.length
     ? current_log_list.map(render_log_row).join('')
-    : '<tr><td colspan="7" class="text-center text-muted py-4">GDS 변경 이력이 없습니다.</td></tr>';
+    : '<tr><td colspan="8" class="text-center text-muted py-4">GDS 변경 이력이 없습니다.</td></tr>';
   var tbody = $('#log_list_tbody');
   tbody.html(html);
   expandedDetails.forEach(function(detail) {
@@ -540,7 +581,7 @@ function merge_live_dispatch_log_table() {
   tbody.empty();
   if (current_log_list.length === 0) {
     tbody.append(
-      '<tr><td colspan="7" class="text-center text-muted py-4">GDS 변경 이력이 없습니다.</td></tr>'
+      '<tr><td colspan="8" class="text-center text-muted py-4">GDS 변경 이력이 없습니다.</td></tr>'
     );
   } else {
     // 서버 응답 순서가 정렬의 단일 기준이다. 새 행뿐 아니라 기존 행도 같은 순서로 재배치한다.
@@ -550,7 +591,7 @@ function merge_live_dispatch_log_table() {
       var eventRow = existing ? existing.row : $(render_log_row(item));
 
       if (existing) {
-        eventRow.children('td').eq(4).html(render_log_summary(item));
+        eventRow.children('td').eq(5).html(render_log_summary(item));
       }
       tbody.append(eventRow);
 
@@ -673,7 +714,7 @@ function load_event_detail(eventId) {
     if (!row.length || row.next('.event-detail-row').length) return;
 
     row.after(
-      '<tr class="event-detail-row" data-event-id="' + eventId + '"><td colspan="7" class="p-3"><div>' +
+      '<tr class="event-detail-row" data-event-id="' + eventId + '"><td colspan="8" class="p-3"><div>' +
       render_event_detail(ret.data || {}) +
       '</div></td></tr>'
     );
@@ -695,6 +736,88 @@ $('body').on('click', '#dispatch_log_collapse_all_btn', function() {
 });
 
 // 이력 상세 및 재실행 이벤트
+$('body').on('change', '.event-select-checkbox', function() {
+  var eventId = String($(this).data('event-id'));
+  if ($(this).is(':checked')) {
+    selected_dispatch_event_ids[eventId] = true;
+  } else {
+    delete selected_dispatch_event_ids[eventId];
+  }
+  update_dispatch_event_selection_ui();
+});
+
+$('#dispatch_log_select_page').on('change', function() {
+  var selected = $(this).is(':checked');
+  current_log_list.forEach(function(item) {
+    var eventId = String(item.id);
+    if (selected) {
+      selected_dispatch_event_ids[eventId] = true;
+    } else {
+      delete selected_dispatch_event_ids[eventId];
+    }
+  });
+  update_dispatch_event_selection_ui();
+});
+
+$('#dispatch_log_bulk_retry_btn').on('click', function() {
+  var eventIds = current_log_list
+    .filter(function(item) {
+      return !!selected_dispatch_event_ids[String(item.id)];
+    })
+    .map(function(item) {
+      return item.id;
+    });
+  if (!eventIds.length || dispatch_event_bulk_retry_in_progress) return;
+
+  var target = eventIds.slice(0, 10).map(function(eventId) {
+    return '이벤트 #' + eventId;
+  }).join(', ');
+  if (eventIds.length > 10) {
+    target += ' 외 ' + (eventIds.length - 10) + '개';
+  }
+
+  open_action_confirm(
+    '선택 이벤트 일괄 재실행 확인',
+    '선택한 GDS 변경 이벤트의 배포 그룹을 현재 설정 기준으로 다시 실행하시겠습니까?',
+    target,
+    '실행 중이거나 활성 배포 그룹이 없는 이벤트는 건너뛰며, 등록된 작업은 기존 Worker가 처리합니다.',
+    function() {
+      dispatch_event_bulk_retry_in_progress = true;
+      update_dispatch_event_selection_ui();
+      $.ajax({
+        url: '/' + PACKAGE_NAME + '/ajax/' + MODULE_NAME + '/' + PAGE_NAME + '/command',
+        type: 'POST',
+        cache: false,
+        data: {
+          command: 'dispatch_event_retry_bulk',
+          arg1: JSON.stringify({event_ids: eventIds}),
+          arg2: null,
+          arg3: null
+        },
+        dataType: 'json',
+        success: function(ret) {
+          if (ret.msg != null) notify(ret.msg, ret.ret);
+          if (ret.modal != null) showModal(ret.modal, ret.title, false);
+          if (ret.json != null) showModal(ret.json, ret.title, true);
+          selected_dispatch_event_ids = {};
+          load_logs(current_log_page);
+          if (ret.reload) location.reload();
+        },
+        error: function() {
+          notify(
+            '일괄 재실행 요청에 실패했습니다. 서버 연결 상태를 확인하세요.',
+            'danger'
+          );
+        },
+        complete: function() {
+          dispatch_event_bulk_retry_in_progress = false;
+          update_dispatch_event_selection_ui();
+        }
+      });
+    }
+  );
+});
+
 $('body').on('click', '.event-detail-btn', function() {
   var button = $(this);
   var row = button.closest('tr');

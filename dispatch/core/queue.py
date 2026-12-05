@@ -1,9 +1,11 @@
 """DB 기반 Destination 작업 큐의 등록, 선점 및 상태 전이."""
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from threading import Event
 from typing import Any
 
+from flask import has_app_context
 from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 
@@ -238,11 +240,14 @@ def _enqueue_dispatch_group(
     start_destination_id: int | None = None,
     force: bool = False,
     record_failure_logs: bool = True,
+    commit_transaction: bool = True,
+    raise_errors: bool = False,
 ) -> bool:
-    """실행 작업을 DB에 등록한다. 재접수 중복 실패 이력은 반복 저장하지 않는다."""
+    """실행 작업을 DB에 등록한다. 외부 트랜잭션 참여와 오류 전파를 지원한다."""
     raw_snapshot = raw_data if isinstance(raw_data, dict) else item_dict.get('data', {})
     try:
-        with F.app.app_context():
+        context = nullcontext() if has_app_context() else F.app.app_context()
+        with context:
             begin_write_transaction(db.session, ModelFPItem)
             if fp_item_id is not None and db.session.query(ModelFPItem.id).filter(
                 ModelFPItem.id == fp_item_id
@@ -255,7 +260,8 @@ def _enqueue_dispatch_group(
                 ModelFPDispatchJob.dedupe_key == dedupe_key
             ).first()
             if existing:
-                db.session.commit()
+                if commit_transaction:
+                    db.session.commit()
                 return True
 
             if db.session.query(ModelFPDispatchGroup.id).filter(
@@ -378,17 +384,24 @@ def _enqueue_dispatch_group(
             job.force = bool(force)
             job.available_time = available_time
             db.session.add(job)
-            db.session.commit()
-        try:
-            notify_dispatch_log_updated(fp_item_id)
-        except Exception:
-            P.logger.exception(
-                'Dispatch 대기열 등록 후 이력 알림 실패: fp_item_id=%s',
-                fp_item_id,
-            )
+            if commit_transaction:
+                db.session.commit()
+        if commit_transaction:
+            try:
+                notify_dispatch_log_updated(fp_item_id)
+            except Exception:
+                P.logger.exception(
+                    'Dispatch 대기열 등록 후 이력 알림 실패: fp_item_id=%s',
+                    fp_item_id,
+                )
         return True
     except IntegrityError:
-        with F.app.app_context():
+        if raise_errors:
+            raise
+        rollback_context = (
+            nullcontext() if has_app_context() else F.app.app_context()
+        )
+        with rollback_context:
             db.session.rollback()
             existing = db.session.query(ModelFPDispatchJob.id).filter(
                 ModelFPDispatchJob.dedupe_key == dedupe_key
@@ -396,7 +409,12 @@ def _enqueue_dispatch_group(
             if existing:
                 return True
     except Exception as exc:
-        with F.app.app_context():
+        if raise_errors:
+            raise
+        rollback_context = (
+            nullcontext() if has_app_context() else F.app.app_context()
+        )
+        with rollback_context:
             db.session.rollback()
         error_message = f'DB 작업 대기열 등록 실패: {mask_sensitive_url(str(exc))}'
         if record_failure_logs:

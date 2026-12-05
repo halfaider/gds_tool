@@ -24,6 +24,7 @@ def get_event_context(
 ) -> dict[str, Any]:
     """Destination 실행 이력에 사용할 이벤트 컨텍스트를 구성한다."""
     item_snapshot = dict(item or {})
+    item_snapshot.pop('_dispatch_is_batch', None)
     raw_snapshot = raw if isinstance(raw, dict) else item_snapshot.get('data', {})
     if not isinstance(raw_snapshot, dict):
         raw_snapshot = {}

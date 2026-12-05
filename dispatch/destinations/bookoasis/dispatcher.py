@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 from ..base import BaseDispatcher
+from ....setup import P
 from ...domain.metadata import normalize_event_metadata
 from ...domain.paths import get_path_module
 from ...config.destination import get_destination_connection
@@ -72,38 +73,47 @@ def _select_library(
 
 
 def _get_scan_folder_path(
-    local_path: str, scan_mode: str, is_folder: bool | None = None,
+    local_path: str, is_batch: bool, is_folder: bool | None = None,
 ) -> str:
     """BookOasis API에 전달할 스캔 폴더 경로를 확정한다."""
     target_path = validate_dispatch_path(
         str(local_path or '').rstrip('/\\'),
     )
     path_module = get_path_module(target_path)
-    if is_folder is None:
-        raise ValueError(
-            'BookOasis 스캔 대상의 is_folder 정보가 없어 요청을 중단합니다.'
-        )
-
-    # BookOasis 스캔 API의 path는 반드시 폴더 경로여야 한다.
-    if scan_mode == 'BATCH' or is_folder:
+    if is_batch:
         return target_path or '/'
+
+    # 유형을 알 수 없으면 파일/폴더 추측을 피하고 전달받은 경로를 그대로 사용한다.
+    if is_folder is None or is_folder:
+        return target_path or '/'
+
+    # BookOasis 스캔 API는 알려진 파일 대상에 한해 부모 폴더를 사용한다.
     return path_module.dirname(target_path) or path_module.sep
 
 
 def _get_bookoasis_scan_data(
     destination: dict[str, Any], item: dict[str, Any], raw: dict[str, Any],
+    *, log_missing_is_folder: bool = False,
 ) -> tuple[str, str, dict[str, Any], str]:
     """요청 경로와 설정된 라이브러리 중 일치하는 항목을 찾는다."""
     context = get_event_context(destination, item, raw)
     if context.get('path_error'):
         raise ValueError(context['path_error'])
 
-    event_data = ((raw.get('msg') or {}).get('data') or {})
-    is_folder = normalize_event_metadata(event_data, item)['is_folder']
+    is_batch = item.get('_dispatch_is_batch') is True
+    is_folder = None
+    if not is_batch:
+        event_data = ((raw.get('msg') or {}).get('data') or {})
+        is_folder = normalize_event_metadata(event_data, item)['is_folder']
+        if is_folder is None and log_missing_is_folder:
+            P.logger.warning(
+                'BookOasis is_folder 정보가 없어 local_path 그대로 스캔합니다: path="%s"',
+                context.get('local_path') or '',
+            )
+
     local_path = str(context.get('local_path') or '')
-    scan_mode = str(item.get('scan_mode') or 'ADD').upper()
     target_path = posixpath.normpath(
-        _get_scan_folder_path(local_path, scan_mode, is_folder)
+        _get_scan_folder_path(local_path, is_batch, is_folder)
     )
 
     _base_url, options = get_destination_connection(destination)
@@ -144,7 +154,9 @@ class BookOasisDispatcher(BaseDispatcher):
         request_body = None
         try:
             _target_path, library_type, library, relative_path = (
-                _get_bookoasis_scan_data(destination, item, raw)
+                _get_bookoasis_scan_data(
+                    destination, item, raw, log_missing_is_folder=True,
+                )
             )
             base_url, _options = get_destination_connection(destination)
             library_id = _get_library_id(library)
@@ -200,17 +212,15 @@ class BookOasisDispatcher(BaseDispatcher):
         self, destination: dict[str, Any], events: list[dict[str, Any]],
         default_timeout: int = 10,
     ) -> list[dict[str, Any]]:
-        """이벤트별 is_folder를 검증한 뒤 부모 폴더 단위로 실행한다."""
-        if not events:
-            return []
-        for event in events:
-            event_item = event.get('item_data') or {}
-            event_raw = event.get('raw_data') or {}
-            event_data = (event_raw.get('msg') or {}).get('data') or {}
-            if normalize_event_metadata(event_data, event_item)['is_folder'] is None:
-                raise ValueError(
-                    'BookOasis 배치 이벤트에 is_folder 정보가 없어 스캔 요청을 중단합니다.'
-                )
+        """여러 이벤트는 공통 부모 폴더를 스캔하고 단건은 개별 실행한다."""
+        if len(events) == 1:
+            event = events[0]
+            return [self.execute(
+                destination,
+                event.get('item_data') or {},
+                event.get('raw_data') or {},
+                default_timeout=default_timeout,
+            )]
 
         return self._execute_parent_folder_batch(
             destination, events, default_timeout,

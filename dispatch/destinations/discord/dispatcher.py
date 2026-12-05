@@ -11,6 +11,8 @@ from ...config.template import TemplateRenderer
 from ...domain.queue import DispatchQueuePolicy
 from ...domain.status import DISCORD_QUEUE_STAGE, DISCORD_QUEUE_RUNNING_STAGE
 from ...policies.rate_limit import (
+    RETRYABLE_STATUS_CODES,
+    calculate_exponential_backoff,
     get_cache_cooldown_remaining,
     get_destination_cooldown_remaining,
     set_cache_cooldown,
@@ -292,6 +294,18 @@ class DiscordDispatcher(BaseDispatcher):
     def apply_rate_limit(
         self, destination_id: int, log_data: dict[str, Any], retry_count: int,
     ) -> None:
+        if (
+            log_data.get('status_code') in RETRYABLE_STATUS_CODES
+            and not log_data.get('retry_after')
+        ):
+            wait_seconds = calculate_exponential_backoff(retry_count)
+            log_data['retry_after'] = wait_seconds
+            log_data['retry_after_source'] = 'exponential_backoff'
+            P.logger.debug(
+                'Discord retry delay fallback selected: source=exponential_backoff '
+                'retry_count=%s wait=%.3fs',
+                retry_count, wait_seconds,
+            )
         apply_discord_rate_limit(destination_id, log_data)
 
     def get_retry_wait_stage(self, decision: Any) -> str:

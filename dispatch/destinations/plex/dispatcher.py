@@ -5,6 +5,7 @@ import time
 from typing import Any
 
 from ..base import BaseDispatcher
+from ....setup import P
 from ...domain.metadata import normalize_event_metadata
 from ...domain.paths import get_path_module
 from ...config.destination import get_destination_connection
@@ -95,18 +96,19 @@ def _select_section(
 
 
 def _get_scan_path(
-    local_path: str, scan_mode: str, is_folder: bool | None,
+    local_path: str, is_batch: bool, is_folder: bool | None,
 ) -> str:
     """Plex 부분 스캔 요청에 사용할 폴더 경로를 확정해 반환한다."""
-    if is_folder is None:
-        raise ValueError(
-            'Plex 스캔 대상의 is_folder 정보가 없어 요청을 중단합니다.'
-        )
-
     path_module, target_path = _normalize_path(local_path)
-    # Plex partial scan API의 path는 반드시 폴더 경로여야 한다.
-    # 파일 경로나 판별할 수 없는 경로를 전달하면 전체 라이브러리가 스캔될 수 있다.
-    if scan_mode == 'BATCH' or is_folder:
+    if is_batch:
+        return target_path
+
+    # 유형을 알 수 없으면 파일/폴더를 추측하지 않고 local_path를 그대로 사용한다.
+    if is_folder is None:
+        return target_path
+
+    # Plex partial scan API에는 알려진 파일 대상의 부모 폴더를 전달한다.
+    if is_folder:
         return target_path
     return path_module.dirname(target_path) or target_path
 
@@ -165,12 +167,19 @@ class PlexDispatcher(BaseDispatcher):
             if context.get('path_error'):
                 raise ValueError(context['path_error'])
             local_path = str(context.get('local_path') or '')
-            scan_mode = str(item.get('scan_mode') or 'ADD').upper()
-            raw_data = raw if isinstance(raw, dict) else {}
-            is_folder = normalize_event_metadata(
-                ((raw_data.get('msg') or {}).get('data') or {}), item,
-            )['is_folder']
-            scan_path = _get_scan_path(local_path, scan_mode, is_folder)
+            is_batch = item.get('_dispatch_is_batch') is True
+            is_folder = None
+            if not is_batch:
+                raw_data = raw if isinstance(raw, dict) else {}
+                is_folder = normalize_event_metadata(
+                    ((raw_data.get('msg') or {}).get('data') or {}), item,
+                )['is_folder']
+                if is_folder is None:
+                    P.logger.warning(
+                        'Plex is_folder 정보가 없어 local_path 그대로 스캔합니다: path="%s"',
+                        local_path,
+                    )
+            scan_path = _get_scan_path(local_path, is_batch, is_folder)
 
             base_url, timeout, headers = self._connection(destination)
             base_headers = dict(headers)
@@ -249,7 +258,16 @@ class PlexDispatcher(BaseDispatcher):
         self, destination: dict[str, Any], events: list[dict[str, Any]],
         default_timeout: int = 60,
     ) -> list[dict[str, Any]]:
-        """같은 부모 폴더의 버퍼링 이벤트를 한 번 스캔한다."""
+        """여러 이벤트는 공통 부모 폴더를 스캔하고 단건은 개별 실행한다."""
+        if len(events) == 1:
+            event = events[0]
+            return [self.execute(
+                destination,
+                event.get('item_data') or {},
+                event.get('raw_data') or {},
+                default_timeout=default_timeout,
+            )]
+
         return self._execute_parent_folder_batch(
             destination, events, default_timeout,
         )
@@ -262,12 +280,14 @@ class PlexDispatcher(BaseDispatcher):
         if context.get('path_error'):
             raise ValueError(context['path_error'])
         local_path = str(context.get('local_path') or '')
-        scan_mode = str(item.get('scan_mode') or 'ADD').upper()
-        raw_data = raw if isinstance(raw, dict) else {}
-        is_folder = normalize_event_metadata(
-            ((raw_data.get('msg') or {}).get('data') or {}), item,
-        )['is_folder']
-        scan_path = _get_scan_path(local_path, scan_mode, is_folder)
+        is_batch = item.get('_dispatch_is_batch') is True
+        is_folder = None
+        if not is_batch:
+            raw_data = raw if isinstance(raw, dict) else {}
+            is_folder = normalize_event_metadata(
+                ((raw_data.get('msg') or {}).get('data') or {}), item,
+            )['is_folder']
+        scan_path = _get_scan_path(local_path, is_batch, is_folder)
         base_url, timeout, headers = self._connection(destination)
         lookup_request = prepare_step_request(
             destination, 'section_lookup', item, raw,
