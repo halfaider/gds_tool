@@ -5,6 +5,7 @@ from typing import Any
 
 from ..destinations.config import get_destination_config
 from ..config.template import TemplateRenderer
+from ..utils import strip_wrapping_quotes
 
 
 def _render_mapping_template(
@@ -21,21 +22,44 @@ def _render_mapping_template(
     return parsed
 
 
+def _clean_mapping_key(key: Any) -> str:
+    """요청에 사용할 필드 이름에서 공백과 바깥 따옴표를 제거한다."""
+    normalized = strip_wrapping_quotes(key)
+    if not normalized:
+        raise ValueError('요청 필드 이름이 비어 있습니다.')
+    return normalized
+
+
+def _normalize_mapping_key(key: Any) -> str:
+    """정규화한 요청 필드 이름을 대소문자 구분 없이 비교한다."""
+    return _clean_mapping_key(key).casefold()
+
+
 def _merge_mapping(
     base: dict[str, Any], additions: dict[str, Any],
     protected_keys: set[str],
 ) -> dict[str, Any]:
-    """필수 기본 키를 보호하면서 사용자 지정 값을 병합한다."""
-    result = dict(base or {})
-    protected = {str(key).lower() for key in protected_keys}
-    for key, value in additions.items():
-        normalized_key = str(key).lower()
+    """필수 기본 키를 보호하면서 중복된 사용자 지정 키를 병합한다."""
+    protected = {_normalize_mapping_key(key) for key in protected_keys}
+    result: dict[str, Any] = {}
+
+    for key, value in (base or {}).items():
+        clean_key = _clean_mapping_key(key)
+        normalized_key = _normalize_mapping_key(clean_key)
+        for existing_key in list(result):
+            if _normalize_mapping_key(existing_key) == normalized_key:
+                result.pop(existing_key)
+        result[clean_key] = value
+
+    for key, value in (additions or {}).items():
+        clean_key = _clean_mapping_key(key)
+        normalized_key = _normalize_mapping_key(clean_key)
         if normalized_key in protected:
             continue
         for existing_key in list(result):
-            if str(existing_key).lower() == normalized_key:
+            if _normalize_mapping_key(existing_key) == normalized_key:
                 result.pop(existing_key)
-        result[str(key)] = value
+        result[clean_key] = value
     return result
 
 

@@ -99,6 +99,7 @@ class DispatchTestingHandlerMixin:
             state = {}
         if not isinstance(state, dict):
             state = {}
+
         return {'ret': 'success', 'state': state}
 
     @staticmethod

@@ -123,17 +123,20 @@ function open_action_confirm(title, message, target, note, callback) {
   var confirmButton = $('#confirm_button');
   var confirmed = false;
 
-  // 공용 확인 버튼의 기존 동작을 이번 확인 콜백으로 교체한다.
-  confirmButton.removeAttr('onclick').prop('onclick', function() {
+  // jQuery prop()에 함수 값을 전달하면 setter 콜백으로 즉시 실행되므로
+  // DOM onclick 속성에 직접 할당해 실제 클릭 시점에만 확인 콜백을 실행한다.
+  confirmButton.removeAttr('onclick');
+  confirmButton[0].onclick = function() {
     if (confirmed) return;
     confirmed = true;
     if (typeof callback === 'function') callback();
-  });
+  };
 
   confirmModal.off('hidden.bs.modal.dispatchConfirmCleanup').one(
     'hidden.bs.modal.dispatchConfirmCleanup',
     function() {
-      confirmButton.removeAttr('onclick').prop('onclick', null);
+      confirmButton[0].onclick = null;
+      confirmButton.removeAttr('onclick');
     }
   );
 

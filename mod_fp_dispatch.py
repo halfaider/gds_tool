@@ -26,7 +26,7 @@ class PageFPDispatch(PluginPageBase):
             'fp_dispatch_log_mode': 'all',
             'fp_dispatch_log_scan_mode': 'all',
             'fp_dispatch_log_search': '',
-            'fp_dispatch_inject_state': '{"form":{"channel":"bot_gds_user","mode":"USER","scan_mode":"ADD","gds_path":"/ROOT/GDRIVE/VIDEO/국내TV/드라마/테스트 (2026)/test.mkv","user":"test_admin","is_folder":null},"raw_json":"","save_item":true}',
+            'fp_dispatch_inject_state': '{"form":{"channel":"bot_gds_user","mode":"USER","scan_mode":"ADD","gds_path":"/ROOT/GDRIVE/VIDEO/국내TV/드라마/테스트 (2026)/test.mkv","user":"test_admin","is_folder":false},"raw_json":"","save_item":true}',
         }
 
     def plugin_load(self) -> None:

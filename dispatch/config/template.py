@@ -8,6 +8,7 @@ from urllib.parse import quote, quote_plus
 
 from jinja2.sandbox import SandboxedEnvironment
 
+from ..utils import strip_wrapping_quotes
 from .conditions import ConditionEvaluator
 from .url import validate_destination_url
 
@@ -200,24 +201,31 @@ class TemplateRenderer:
         text = (rendered_text or '').strip()
         if not text:
             return {}
+
         try:
             parsed = json.loads(text)
             if isinstance(parsed, dict):
-                return {str(k): str(v) for k, v in parsed.items()}
+                return {
+                    strip_wrapping_quotes(key): str(value)
+                    for key, value in parsed.items()
+                }
         except (ValueError, TypeError):
             pass
 
         result = {}
         for line in text.splitlines():
-            line = line.strip()
-            if not line or line.startswith('#'):
+            line = line.strip().rstrip(',').strip()
+            if not line or line in ('{', '}') or line.startswith('#'):
                 continue
             separators = [pos for pos in (line.find(':'), line.find('=')) if pos >= 0]
             if not separators:
                 continue
             separator_pos = min(separators)
-            k, v = line[:separator_pos], line[separator_pos + 1:]
-            result[k.strip()] = v.strip()
+            key = strip_wrapping_quotes(line[:separator_pos])
+            value = line[separator_pos + 1:].strip().rstrip(',').strip()
+            value = strip_wrapping_quotes(value)
+            if key:
+                result[key] = value
         return result
 
     def render_request(
