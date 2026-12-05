@@ -192,7 +192,10 @@ function save_pending_draft_destinations(callback) {
       save_pending_draft_destinations(callback);
       return;
     }
-    notify(ret.msg || '배포 단계 저장에 실패했습니다.', 'danger');
+    notify(
+      ret.msg || '배포 단계 저장에 실패했습니다.',
+      ret.ret === 'warning' ? 'warning' : 'danger'
+    );
     if (typeof callback === 'function') callback(false);
   });
 }

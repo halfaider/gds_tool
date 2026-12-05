@@ -359,7 +359,7 @@ class DispatchSettingsHandlerMixin:
                     path_rules,
                 )
             except ValueError as exc:
-                return {'ret': 'error', 'msg': str(exc)}
+                return {'ret': 'warning', 'msg': str(exc)}
 
             wh.enabled = bool(payload.get('enabled', True))
             wh.group_id = group_id

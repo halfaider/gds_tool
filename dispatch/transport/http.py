@@ -445,7 +445,7 @@ def format_dispatch_error(
         prefix = 'ERROR'
 
     detail = mask_sensitive_text(message).strip() if message is not None else ''
-    if detail and code is not None and prefix.startswith('HTTP '):
+    if code is not None and not 200 <= code < 300:
         detail = re.sub(rf'^HTTP\s+{code}\s*:?\s*', '', detail, flags=re.IGNORECASE)
         detail = re.sub(rf'^{code}\s+', '', detail)
     return truncate_text(f'{prefix}: {detail}' if detail else prefix)
