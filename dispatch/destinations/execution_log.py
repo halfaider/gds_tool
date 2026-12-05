@@ -9,9 +9,9 @@ from urllib.parse import urlencode
 import requests
 
 from ..config.template import TemplateRenderer
+from ..utils import truncate_text
 from ..transport.http import (
     extract_retry_after_details,
-    truncate_text,
     format_dispatch_error,
     mask_sensitive_headers,
     mask_sensitive_text,

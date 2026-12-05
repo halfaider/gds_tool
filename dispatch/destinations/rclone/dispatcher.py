@@ -9,6 +9,7 @@ from typing import Any
 import requests
 
 from ....setup import P
+from ...utils import truncate_text
 from ..base import BaseDispatcher
 from ...transport.http import (
     join_url,
@@ -17,7 +18,6 @@ from ...transport.http import (
     mask_sensitive_url,
     send_http_request,
     read_response_limited,
-    truncate_text,
     extract_retry_after,
     format_dispatch_error,
 )

@@ -8,17 +8,15 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
-MAX_RESPONSE_LOG_BYTES = 65536  # UTF-8 바이트
+from ..utils import MAX_LOG_TEXT_BYTES, truncate_text
 
 __all__ = [
-    'MAX_RESPONSE_LOG_BYTES',
     'mask_sensitive_headers',
     'mask_sensitive_url',
     'restore_sensitive_url',
     'mask_sensitive_template',
     'restore_sensitive_template',
     'mask_sensitive_text',
-    'truncate_text',
     'format_dispatch_error',
     'read_response_limited',
     'parse_float',
@@ -421,19 +419,6 @@ def mask_sensitive_text(value: Any) -> str:
         return _mask_unstructured_text(text)
 
 
-def truncate_text(text: Any, max_bytes: int = MAX_RESPONSE_LOG_BYTES) -> str:
-    """UTF-8 바이트 한도를 기준으로 로그 문자열을 자른다."""
-    if text is None:
-        return ''
-    raw = str(text).encode('utf-8', errors='replace')
-    if len(raw) <= max_bytes:
-        return raw.decode('utf-8', errors='replace')
-    suffix = '\n...[truncated]'
-    content_limit = max(0, max_bytes - len(suffix.encode('utf-8')))
-    truncated = raw[:content_limit].decode('utf-8', errors='ignore')
-    return truncated + suffix
-
-
 def format_dispatch_error(
     status: str, message: Any = None, status_code: int | None = None,
 ) -> str:
@@ -467,7 +452,7 @@ def format_dispatch_error(
 
 
 def read_response_limited(
-    resp: requests.Response, max_bytes: int = MAX_RESPONSE_LOG_BYTES,
+    resp: requests.Response, max_bytes: int = MAX_LOG_TEXT_BYTES,
 ) -> str:
     """응답 스트림을 바이트 한도 내에서 읽고 초과 시 잘림 표시를 추가한다."""
     chunks = []

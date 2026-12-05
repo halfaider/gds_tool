@@ -9,11 +9,11 @@ import requests
 
 from .request import prepare_step_request
 from ..config.template import TemplateRenderer
+from ..utils import truncate_text
 from ..transport.http import (
     extract_retry_after_details,
     parse_float,
     read_response_limited,
-    truncate_text,
     extract_remaining_reset_after,
     format_dispatch_error,
     mask_sensitive_headers,
