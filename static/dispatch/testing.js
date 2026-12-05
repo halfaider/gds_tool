@@ -1,8 +1,37 @@
 // -----------------------------------------------------------------------------
 // 수동 데이터 주입 및 단건 배포 테스트
 // -----------------------------------------------------------------------------
-$('body').on('click', '.destination-test-btn', function() {
-  var destinationId = $(this).data('id');
+var dispatch_inject_state_loaded = false;
+var dispatch_inject_state_loading = false;
+var dispatch_inject_state_callbacks = [];
+
+function load_dispatch_inject_state(callback) {
+  if (dispatch_inject_state_loaded) {
+    if (typeof callback === 'function') callback(true);
+    return;
+  }
+  if (typeof callback === 'function') {
+    dispatch_inject_state_callbacks.push(callback);
+  }
+  if (dispatch_inject_state_loading) return;
+
+  dispatch_inject_state_loading = true;
+  globalSendCommandPage('dispatch_inject_state', 'get', null, null, function(ret) {
+    dispatch_inject_state_loading = false;
+    if (ret.ret === 'success') {
+      apply_inject_state(ret.state);
+      dispatch_inject_state_loaded = true;
+    }
+
+    var callbacks = dispatch_inject_state_callbacks;
+    dispatch_inject_state_callbacks = [];
+    callbacks.forEach(function(complete) {
+      complete(dispatch_inject_state_loaded);
+    });
+  });
+}
+
+function run_destination_test(destinationId) {
   var destination = destinations_cache.find(function(item) {
     return String(item.id) === String(destinationId);
   });
@@ -49,6 +78,20 @@ $('body').on('click', '.destination-test-btn', function() {
       });
     }
   );
+}
+
+$('body').on('click', '.destination-test-btn', function() {
+  var destinationId = $(this).data('id');
+  var button = $(this);
+  button.prop('disabled', true);
+  load_dispatch_inject_state(function(loaded) {
+    button.prop('disabled', false);
+    if (!loaded) {
+      notify('기존 테스트 데이터를 불러오지 못했습니다. 다시 시도해 주세요.', 'warning');
+      return;
+    }
+    run_destination_test(destinationId);
+  });
 });
 
 // -----------------------------------------------------------------------------
@@ -82,11 +125,21 @@ function apply_inject_state(state) {
 }
 
 $('#open_inject_btn').on('click', function(){
+  var button = $(this);
   $('#inject_result_box').hide().text('');
-  globalSendCommandPage('dispatch_inject_state', 'get', null, null, function(ret){
-    if (ret.ret === 'success') apply_inject_state(ret.state);
+  button.prop('disabled', true);
+  load_dispatch_inject_state(function(loaded) {
+    button.prop('disabled', false);
+    if (!loaded) {
+      notify('기존 테스트 데이터를 불러오지 못했습니다. 다시 시도해 주세요.', 'warning');
+      return;
+    }
     $('#injectModal').modal('show');
   });
+});
+
+$(document).ready(function() {
+  load_dispatch_inject_state();
 });
 
 function run_inject(dryRun) {
