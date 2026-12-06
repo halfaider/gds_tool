@@ -7,7 +7,7 @@ from typing import Any
 from ..base import BaseDispatcher
 from ....setup import P
 from ...domain.metadata import normalize_event_metadata
-from ...domain.paths import get_path_module
+from ...domain.paths import get_path_module, resolve_is_folder
 from ...config.destination import get_destination_connection
 from ...config.template import validate_dispatch_path
 from ..request import prepare_step_request
@@ -23,6 +23,23 @@ from ..execution_log import (
     make_request_log,
     update_request_log,
 )
+
+
+KNOWN_FILE_EXTENSIONS = frozenset({
+    # Video
+    '.mkv', '.mp4', '.m4v', '.avi', '.mov', '.wmv', '.mpg', '.mpeg',
+    '.ts', '.m2ts', '.mts', '.vob', '.webm', '.flv', '.ogv', '.divx',
+    '.3gp', '.asf',
+    # Audio
+    '.mp3', '.m4a', '.m4b', '.flac', '.aac', '.ogg', '.opus', '.wma',
+    '.wav', '.aiff', '.alac', '.ape', '.wv',
+    # Subtitles
+    '.srt', '.smi', '.ssa', '.ass', '.vtt', '.sub', '.idx',
+    # Images
+    '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp',
+    # Metadata
+    '.yaml', '.yml',
+})
 
 
 def _normalize_path(path: str) -> tuple[Any, str]:
@@ -171,12 +188,15 @@ class PlexDispatcher(BaseDispatcher):
             is_folder = None
             if not is_batch:
                 raw_data = raw if isinstance(raw, dict) else {}
-                is_folder = normalize_event_metadata(
+                metadata_is_folder = normalize_event_metadata(
                     ((raw_data.get('msg') or {}).get('data') or {}), item,
                 )['is_folder']
+                is_folder = resolve_is_folder(
+                    local_path, metadata_is_folder, KNOWN_FILE_EXTENSIONS,
+                )
                 if is_folder is None:
                     P.logger.warning(
-                        'Plex is_folder 정보가 없어 local_path 그대로 스캔합니다: path="%s"',
+                        '파일/폴더 여부 판단 불가: path="%s"',
                         local_path,
                     )
             scan_path = _get_scan_path(local_path, is_batch, is_folder)
@@ -284,9 +304,12 @@ class PlexDispatcher(BaseDispatcher):
         is_folder = None
         if not is_batch:
             raw_data = raw if isinstance(raw, dict) else {}
-            is_folder = normalize_event_metadata(
+            metadata_is_folder = normalize_event_metadata(
                 ((raw_data.get('msg') or {}).get('data') or {}), item,
             )['is_folder']
+            is_folder = resolve_is_folder(
+                local_path, metadata_is_folder, KNOWN_FILE_EXTENSIONS,
+            )
         scan_path = _get_scan_path(local_path, is_batch, is_folder)
         base_url, timeout, headers = self._connection(destination)
         lookup_request = prepare_step_request(

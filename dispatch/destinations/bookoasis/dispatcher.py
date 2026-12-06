@@ -7,7 +7,7 @@ from typing import Any
 from ..base import BaseDispatcher
 from ....setup import P
 from ...domain.metadata import normalize_event_metadata
-from ...domain.paths import get_path_module
+from ...domain.paths import get_path_module, resolve_is_folder
 from ...config.destination import get_destination_connection
 from ...config.template import validate_dispatch_path
 from ..request import prepare_step_request
@@ -19,6 +19,19 @@ from ..execution_log import (
     make_request_log,
     update_request_log,
 )
+
+
+KNOWN_FILE_EXTENSIONS = frozenset({
+    # Documents
+    '.zip', '.cbz', '.epub', '.pdf', '.txt',
+    # Images
+    '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp',
+    # Audio
+    '.mp3', '.m4a', '.m4b', '.flac', '.aac', '.ogg', '.opus', '.wma',
+    '.wav', '.aiff', '.alac', '.ape', '.wv',
+    # Metadata
+    '.yaml', '.yml',
+})
 
 
 def _get_library_id(library: dict[str, Any]) -> Any:
@@ -93,25 +106,22 @@ def _get_scan_folder_path(
 
 def _get_bookoasis_scan_data(
     destination: dict[str, Any], item: dict[str, Any], raw: dict[str, Any],
-    *, log_missing_is_folder: bool = False,
-) -> tuple[str, str, dict[str, Any], str]:
+) -> tuple[str, str, dict[str, Any], str, bool | None]:
     """요청 경로와 설정된 라이브러리 중 일치하는 항목을 찾는다."""
     context = get_event_context(destination, item, raw)
     if context.get('path_error'):
         raise ValueError(context['path_error'])
 
     is_batch = item.get('_dispatch_is_batch') is True
+    local_path = str(context.get('local_path') or '')
     is_folder = None
     if not is_batch:
         event_data = ((raw.get('msg') or {}).get('data') or {})
-        is_folder = normalize_event_metadata(event_data, item)['is_folder']
-        if is_folder is None and log_missing_is_folder:
-            P.logger.warning(
-                'BookOasis is_folder 정보가 없어 local_path 그대로 스캔합니다: path="%s"',
-                context.get('local_path') or '',
-            )
+        metadata_is_folder = normalize_event_metadata(event_data, item)['is_folder']
+        is_folder = resolve_is_folder(
+            local_path, metadata_is_folder, KNOWN_FILE_EXTENSIONS,
+        )
 
-    local_path = str(context.get('local_path') or '')
     target_path = posixpath.normpath(
         _get_scan_folder_path(local_path, is_batch, is_folder)
     )
@@ -127,7 +137,7 @@ def _get_bookoasis_scan_data(
             f'BookOasis 라이브러리 매핑에서 경로를 찾을 수 없습니다: {target_path}'
         )
     library_type, library, relative_path = selected
-    return target_path, library_type, library, relative_path
+    return target_path, library_type, library, relative_path, is_folder
 
 
 def dispatch_bookoasis(
@@ -153,11 +163,14 @@ class BookOasisDispatcher(BaseDispatcher):
         headers: dict[str, Any] = {}
         request_body = None
         try:
-            _target_path, library_type, library, relative_path = (
-                _get_bookoasis_scan_data(
-                    destination, item, raw, log_missing_is_folder=True,
-                )
+            _target_path, library_type, library, relative_path, is_folder = (
+                _get_bookoasis_scan_data(destination, item, raw)
             )
+            if item.get('_dispatch_is_batch') is not True and is_folder is None:
+                P.logger.warning(
+                    '파일/폴더 여부 판단 불가: path="%s"',
+                    _target_path,
+                )
             base_url, _options = get_destination_connection(destination)
             library_id = _get_library_id(library)
             timeout = int(destination.get('timeout') or default_timeout or 60)
@@ -231,7 +244,7 @@ class BookOasisDispatcher(BaseDispatcher):
         raw: dict[str, Any],
     ) -> dict[str, Any]:
         base_url, _options = get_destination_connection(destination)
-        target_path, library_type, library, relative_path = (
+        target_path, library_type, library, relative_path, _is_folder = (
             _get_bookoasis_scan_data(destination, item, raw)
         )
         scan_request = prepare_step_request(
