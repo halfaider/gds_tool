@@ -82,18 +82,14 @@ function render_destination_table() {
         currentGroup.destinations.push(destination);
       });
       var executionPlanHtml = planGroups.length
-        ? '<div class="execution-plan-flow">' + planGroups.map(function(planGroup, index) {
-            var connector = index
-              ? '<span class="execution-plan-connector"></span>'
-              : '';
+        ? '<div class="execution-plan-flow">' + planGroups.map(function(planGroup) {
             var destinationNames = planGroup.destinations.map(function(destination) {
               return escapeHtml(destination.name);
             });
             var segments = destinationNames.map(function(name) {
               return '<span class="execution-plan-item">' + name + '</span>';
             }).join('');
-            return connector +
-              '<span class="execution-plan-order" title="' + destinationNames.join(', ') + '">' +
+            return '<span class="execution-plan-order" title="' + destinationNames.join(', ') + '">' +
               segments + '</span>';
           }).join('') + '</div>'
         : '<span class="text-muted">등록된 실행 동작 없음</span>';
