@@ -146,12 +146,10 @@ function load_logs(page, options) {
 function badge_for_retry_state(retryState) {
   var labels = {
     WAITING: '재시도 대기',
-    PREPARING: '재시도 준비',
     RUNNING: '재시도 중'
   };
   var classes = {
     WAITING: 'secondary',
-    PREPARING: 'secondary',
     RUNNING: 'info'
   };
   var label = labels[retryState] || retryState || '알 수 없음';
@@ -163,7 +161,6 @@ function badge_for_status(status) {
   var labels = {
     PENDING: '대기',
     RUNNING: '전송 중',
-    RATE_LIMIT_CHECK: '전송 준비',
     SUCCESS: '성공',
     PARTIAL: '일부 실패',
     FAILED: '실패',
@@ -176,7 +173,6 @@ function badge_for_status(status) {
   var classes = {
     PENDING: 'secondary',
     RUNNING: 'info',
-    RATE_LIMIT_CHECK: 'secondary',
     SUCCESS: 'success',
     PARTIAL: 'warning',
     FAILED: 'danger',
@@ -469,7 +465,6 @@ function render_log_summary(item) {
     ['success', '성공', 'success'],
     ['failed', '실패', 'failed'],
     ['running', '전송 중', 'running'],
-    ['rate_limit_check', '전송 준비', 'muted'],
     ['pending', '대기', 'pending'],
     ['skipped', '미실행', 'muted']
   ];
@@ -645,10 +640,10 @@ function render_event_detail(eventData) {
 
     var actions = groupItem.actions || [];
     if (!actions.length) {
-      html += '<div class="text-muted small">실행 단계가 없습니다.</div>';
+      html += '<div class="text-muted small">실행 동작 기록이 없습니다.</div>';
     } else {
-      html += '<div class="table-responsive event-detail-steps"><table class="table table-sm table-bordered mb-0 event-detail-table">';
-      html += '<thead><tr><th>배포 단계</th><th style="width:130px;">유형</th><th style="width:130px;">상태</th><th style="width:90px;" class="text-right">작업</th></tr></thead><tbody>';
+      html += '<div class="table-responsive event-detail-actions"><table class="table table-sm table-bordered mb-0 event-detail-table">';
+      html += '<thead><tr><th>실행 동작</th><th style="width:130px;">유형</th><th style="width:130px;">상태</th><th style="width:90px;" class="text-right">작업</th></tr></thead><tbody>';
       actions.forEach(function(action, actionIndex) {
         html += '<tr class="event-detail-action-row" data-action-index="' + actionIndex + '">';
         html += '<td>' + escapeHtml(action.destination_name || ('배포 #' + action.destination_id)) + '</td>';
@@ -664,8 +659,8 @@ function render_event_detail(eventData) {
           ' data-event-id="' + eventData.id + '"' +
           ' data-group-id="' + (groupItem.group_id || '') + '"' +
           ' data-destination-id="' + (action.destination_id || '') + '"' +
-          (groupRunning ? ' disabled title="그룹 작업이 실행 중이거나 대기 중입니다."' : ' title="이 단계부터 재실행"') + '>' +
-          '이 단계부터 재실행</button>';
+          (groupRunning ? ' disabled title="그룹 작업이 실행 중이거나 대기 중입니다."' : ' title="이 동작부터 재실행"') + '>' +
+          '이 동작부터 재실행</button>';
         html += '</td></tr>';
 
         (action.details || []).forEach(function(detail) {
@@ -837,13 +832,13 @@ $('body').on('click', '.event-retry-btn', function() {
   });
   open_action_confirm(
     'GDS 변경 이벤트 재실행 확인',
-    '이 이벤트에 대해 기존 실행 그룹의 배포을 다시 실행하시겠습니까?',
+    '이 이벤트에 대해 기존 실행 그룹의 배포를 다시 실행하시겠습니까?',
     eventItem ? '이벤트 #' + eventId + '\n' + (eventItem.gds_path || '') : '이벤트 #' + eventId,
-    '현재 활성화된 배포 그룹과 단계 설정으로 새 작업을 등록합니다.',
+    '현재 활성화된 배포 그룹과 실행 계획으로 새 작업을 등록합니다.',
     function() {
       globalSendCommandPage('dispatch_event_retry', eventId, null, null, function(ret) {
         if (ret.ret === 'success') {
-          notify(ret.msg || '재실행 작업을 등록했습니다.', 'success');
+          load_logs(current_log_page);
         }
       });
     }
@@ -859,15 +854,13 @@ $('body').on('click', '.event-action-retry-btn', function() {
   };
   var actionName = button.closest('tr').find('td:first').text();
   open_action_confirm(
-    '배포 단계 재실행 확인',
-    '선택한 배포 단계부터 같은 그룹의 후속 단계까지 다시 실행하시겠습니까?',
+    '실행 동작 재실행 확인',
+    '선택한 동작과 같은 순서의 병렬 동작 및 이후 순서의 동작을 다시 실행하시겠습니까?',
     actionName + ' (이벤트 #' + payload.event_id + ')',
     '해당 그룹에 실행 중인 작업이 있으면 등록되지 않습니다.',
     function() {
       globalSendCommandPage('dispatch_event_action_retry', JSON.stringify(payload), null, null, function(ret) {
-        if (ret.ret === 'success') {
-          notify(ret.msg || '재실행 작업을 등록했습니다.', 'success');
-        }
+        if (ret.ret === 'success') load_logs(current_log_page);
       });
     }
   );

@@ -26,6 +26,22 @@ class BaseDestinationConfig:
     supports_path_rules = True
 
     request_steps: dict[str, frozenset[str]] = {}
+    operations = ({'value': 'send', 'label': '전송'},)
+    default_operation = 'send'
+
+    def normalize_operation(self, value: Any) -> str:
+        """Destination 유형에서 지원하는 실행 동작을 검증한다."""
+        if value is None or value == '':
+            value = self.default_operation
+        if not isinstance(value, str):
+            raise ValueError('배포 동작 식별자는 문자열이어야 합니다.')
+        operation = value.strip().lower()
+        allowed_operations = {
+            option['value'] for option in self.operations
+        }
+        if operation not in allowed_operations:
+            raise ValueError('선택한 배포 동작을 이 Destination 유형에서 지원하지 않습니다.')
+        return operation
 
     def normalize_connection(
         self,
@@ -44,24 +60,20 @@ class BaseDestinationConfig:
         }
 
     def normalize_request_settings(self, value: Any) -> dict[str, Any]:
-        """모든 HTTP 단계에서 공통으로 사용할 추가 요청값을 정규화한다."""
+        """공통 요청 템플릿 입력값을 보존하고 문자열 형식과 길이를 검증한다."""
         if value is None:
             return {}
         if not isinstance(value, dict):
             raise ValueError('공통 HTTP 요청 설정 형식이 올바르지 않습니다.')
 
-        allowed_fields = (
-            set().union(*self.request_steps.values())
-            if self.request_steps else set()
-        )
+        # 저장 단계에서는 유형별 실행 지원 여부와 무관하게 입력값을 보존한다.
+        # 실제 요청 단계에서 request_steps를 기준으로 사용할 필드를 제한한다.
         normalized: dict[str, Any] = {}
         for field, max_length in (
             ('headers_template', 16384),
             ('params_template', 16384),
             ('body_template', 65536),
         ):
-            if field not in allowed_fields:
-                continue
             raw = value.get(field)
             if raw in (None, ''):
                 continue
@@ -79,15 +91,15 @@ class BaseDestinationConfig:
         request_settings: dict[str, Any],
         path_rules: list[dict[str, str]],
     ) -> dict[str, Any]:
-        """Destination 설정 입력을 모델 저장 필드로 정규화한다."""
-        if self.uses_http_templates:
-            method = str(payload.get('method') or 'POST').upper().strip()
-            body_type = str(payload.get('body_type') or 'none').lower().strip()
-            if method not in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'):
-                raise ValueError('지원하지 않는 HTTP 메서드입니다.')
-            if body_type not in ('none', 'json', 'form', 'raw'):
-                raise ValueError('지원하지 않는 Body 형식입니다.')
+        """프로필 입력값은 보존하고 유형별 실행 정책은 Dispatcher에서 적용한다."""
+        method = str(payload.get('method') or 'POST').upper().strip()
+        body_type = str(payload.get('body_type') or 'none').lower().strip()
+        if method not in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'):
+            raise ValueError('지원하지 않는 HTTP 메서드입니다.')
+        if body_type not in ('none', 'json', 'form', 'raw'):
+            raise ValueError('지원하지 않는 Body 형식입니다.')
 
+        if self.uses_http_templates:
             rate_limit_count = max(
                 0, min(1000, int(payload.get('rate_limit_count') or 0)),
             )
@@ -148,12 +160,12 @@ class BaseDestinationConfig:
                     or 10
                 )),
             ),
-            'method': 'POST',
-            'url_template': '',
-            'headers_template': '',
-            'params_template': '',
-            'body_type': 'none',
-            'body_template': '',
+            'method': method,
+            'url_template': str(payload.get('url_template') or '')[:2048],
+            'headers_template': str(payload.get('headers_template') or '')[:16384],
+            'params_template': str(payload.get('params_template') or '')[:16384],
+            'body_type': body_type,
+            'body_template': str(payload.get('body_template') or '')[:65536],
             'path_rules': path_rules if self.supports_path_rules else [],
             'rate_limit_count': max(
                 0, min(1000, int(payload.get('rate_limit_count') or 0)),

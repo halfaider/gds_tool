@@ -10,7 +10,7 @@ from .models import (
     ModelFPDispatchJob,
     ModelFPDispatchLog,
 )
-from ..domain.status import NON_FAILURE_ACTION_STATUSES, RATE_LIMIT_EXECUTION_STAGE
+from ..domain.status import NON_FAILURE_ACTION_STATUSES
 
 
 def _json_array_contains_id(
@@ -38,6 +38,7 @@ def build_dispatch_event_status_filters(
     log = aliased(ModelFPDispatchLog)
     newer_log = aliased(ModelFPDispatchLog)
     newer_job = aliased(ModelFPDispatchJob)
+    newer_event_job = aliased(ModelFPDispatchJob)
     newer_job_log = aliased(ModelFPDispatchLog)
     newer_job_destination = aliased(ModelFPDestination)
     legacy_destination = aliased(ModelFPDestination)
@@ -49,7 +50,7 @@ def build_dispatch_event_status_filters(
         job_item: Any, destination_id: Any,
         job_log: Any, destination: Any,
     ) -> Any:
-        """작업 스냅샷 또는 현재 실행 상태에 해당 단계가 포함되는지 확인한다."""
+        """작업 스냅샷 또는 현재 실행 상태에 해당 동작이 포함되는지 확인한다."""
         job_log_exists = session.query(job_log.id).filter(
             job_log.job_id == job_item.id,
             job_log.destination_id == destination_id,
@@ -74,23 +75,21 @@ def build_dispatch_event_status_filters(
     has_running = session.query(job.id).filter(
         job.fp_item_id == item_model.id,
         job.status == 'RUNNING',
-        or_(
-            job.execution_stage.is_(None),
-            job.execution_stage != RATE_LIMIT_EXECUTION_STAGE,
-        ),
-    ).exists()
-    has_rate_check = session.query(job.id).filter(
-        job.fp_item_id == item_model.id,
-        job.status == 'RUNNING',
-        job.execution_stage == RATE_LIMIT_EXECUTION_STAGE,
     ).exists()
     has_pending_job = session.query(job.id).filter(
         job.fp_item_id == item_model.id,
         job.status == 'PENDING',
     ).exists()
+    # 같은 그룹의 더 최신 작업이 있으면 이전 작업의 실패 상태는 현재 상태에서 제외한다.
+    newer_group_job_exists = session.query(newer_event_job.id).filter(
+        newer_event_job.fp_item_id == job.fp_item_id,
+        newer_event_job.group_id == job.group_id,
+        newer_event_job.id > job.id,
+    ).exists()
     has_failed_job = session.query(job.id).filter(
         job.fp_item_id == item_model.id,
         job.status == 'FAILED',
+        ~newer_group_job_exists,
     ).exists()
     has_jobs = session.query(job.id).filter(
         job.fp_item_id == item_model.id,
@@ -124,7 +123,7 @@ def build_dispatch_event_status_filters(
         ~newer_log_exists,
     )
 
-    # 후속 작업이 같은 단계를 포함하면 이전 실행 로그는 현재 상태에서 제외한다.
+    # 후속 작업이 같은 동작을 포함하면 이전 실행 로그는 현재 상태에서 제외한다.
     source_job_group_id = session.query(ModelFPDispatchJob.group_id).filter(
         ModelFPDispatchJob.id == log.job_id,
         ModelFPDispatchJob.fp_item_id == log.fp_item_id,
@@ -164,15 +163,13 @@ def build_dispatch_event_status_filters(
         log.status == 'SUCCESS',
     ).exists()
 
-    has_running_or_rate_check = or_(has_running, has_rate_check)
-    has_active = or_(has_running_or_rate_check, has_pending_job, item_model.dispatch_status == 'PENDING')
+    has_active = or_(has_running, has_pending_job, item_model.dispatch_status == 'PENDING')
     has_failed = or_(has_failed_job, has_failed_log)
     has_success = has_success_log
 
     return {
         'RUNNING': has_running,
-        'RATE_LIMIT_CHECK': and_(~has_running, has_rate_check),
-        'PENDING': and_(~has_running, ~has_rate_check, or_(
+        'PENDING': and_(~has_running, or_(
             item_model.dispatch_status == 'PENDING', has_pending_job,
         )),
         'FAILED': and_(~has_active, has_failed, ~has_success),

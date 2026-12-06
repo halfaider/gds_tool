@@ -9,6 +9,8 @@ from ..base_config import (
 class ShyniConfig(BaseDestinationConfig):
     """Shyni 연결 정보와 공통 인증 헤더를 관리한다."""
     default_timeout = 60
+    operations = ({'value': 'scan', 'label': '라이브러리 스캔'},)
+    default_operation = 'scan'
     uses_http_templates = False
     request_steps = {
         'section_lookup': STANDARD_REQUEST_FIELDS,

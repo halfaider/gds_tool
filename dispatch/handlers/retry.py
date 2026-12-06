@@ -14,6 +14,7 @@ from ..persistence.transaction import begin_write_transaction
 from ..core.events import notify_dispatch_log_updated
 from ..core.ingress import find_matching_dispatch_groups
 from ..core.queue import _enqueue_dispatch_group, _record_dispatch_failure
+from ..domain.plan import filter_destinations_from_order
 from .payload import parse_json_object
 
 
@@ -85,7 +86,7 @@ def _retry_dispatch_event(event_id: int) -> dict[str, Any]:
                     'status': 'skipped',
                     'queued_groups': 0,
                     'msg': (
-                        '이미 대기 중이거나 실행 중인 Destination이 있습니다. '
+                        '이미 대기 중이거나 실행 중인 동작이 있습니다. '
                         '현재 작업이 끝난 뒤 다시 실행하세요.'
                     ),
                 }
@@ -185,11 +186,11 @@ def _retry_dispatch_event(event_id: int) -> dict[str, Any]:
         )
     elif not queued_groups:
         status = 'skipped'
-        message = '재실행할 수 있는 활성 Destination 그룹이 없습니다.'
+        message = '재실행할 수 있는 활성 배포 그룹이 없습니다.'
     else:
         status = 'success'
         message = (
-            f'{len(queued_groups)}개 그룹의 Destination을 '
+            f'{len(queued_groups)}개 그룹의 동작을 '
             'DB 대기열에 다시 등록했습니다.'
         )
 
@@ -295,10 +296,10 @@ class DispatchRetryHandlerMixin:
     def _handle_dispatch_event_action_retry(
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
-        """선택한 Destination 단계부터 후속 단계를 다시 실행하도록 등록한다."""
+        """선택한 실행 동작과 같은 순서 및 후속 순서의 동작을 다시 실행하도록 등록한다."""
         try:
             payload = parse_json_object(
-                arg1, label='Destination 단계 재시도 데이터',
+                arg1, label='실행 동작 재시도 데이터',
             )
         except ValueError as exc:
             return {'ret': 'warning', 'msg': str(exc)}
@@ -307,7 +308,7 @@ class DispatchRetryHandlerMixin:
             group_id = int(payload.get('group_id'))
             destination_id = int(payload.get('destination_id'))
         except (TypeError, ValueError, OverflowError):
-            return {'ret': 'warning', 'msg': '이벤트 또는 Destination 식별자가 올바르지 않습니다.'}
+            return {'ret': 'warning', 'msg': '이벤트 또는 실행 동작 식별자가 올바르지 않습니다.'}
 
         try:
             with F.app.app_context():
@@ -338,14 +339,14 @@ class DispatchRetryHandlerMixin:
                     db.session.rollback()
                     return {
                         'ret': 'warning',
-                        'msg': '선택한 Destination이 해당 그룹에 존재하지 않습니다.',
+                        'msg': '선택한 실행 동작이 해당 그룹에 존재하지 않습니다.',
                     }
 
                 item_data = item.as_dict()
                 raw_data = item.data if isinstance(item.data, dict) else {}
-                group_steps = [
-                    step.as_dict()
-                    for step in db.session.query(ModelFPDestination).filter(
+                group_destinations = [
+                    group_destination.as_dict()
+                    for group_destination in db.session.query(ModelFPDestination).filter(
                         ModelFPDestination.group_id == group_id,
                     ).order_by(
                         ModelFPDestination.sort_order,
@@ -353,29 +354,26 @@ class DispatchRetryHandlerMixin:
                     ).all()
                 ]
                 start_index = next((
-                    index for index, step in enumerate(group_steps)
-                    if step['id'] == destination_id
+                    index
+                    for index, group_destination in enumerate(group_destinations)
+                    if group_destination['id'] == destination_id
                 ), None)
                 if start_index is None:
                     db.session.rollback()
                     return {
                         'ret': 'warning',
-                        'msg': '그룹에서 재실행할 단계를 찾을 수 없습니다.',
+                        'msg': '실행 계획에서 재실행할 동작을 찾을 수 없습니다.',
                     }
 
-                failure_steps = [
-                    step
-                    for index, step in enumerate(
-                        group_steps[start_index:], start=start_index,
-                    )
-                    if index == start_index or step.get('enabled')
-                ]
+                retry_destinations = filter_destinations_from_order(
+                    group_destinations, destination_id,
+                )
                 persisted = _enqueue_dispatch_group(
                     group_id,
                     event_id,
                     item_data,
                     raw_data,
-                    failure_steps,
+                    retry_destinations,
                     dedupe_key=(
                         f'event-action-retry:{event_id}:{group_id}:'
                         f'{destination_id}:{uuid.uuid4().hex}'
@@ -389,7 +387,7 @@ class DispatchRetryHandlerMixin:
                     db.session.rollback()
                     return {
                         'ret': 'danger',
-                        'msg': 'Destination 재실행 작업 등록에 실패했습니다.',
+                        'msg': '실행 동작 재실행 작업 등록에 실패했습니다.',
                     }
 
                 item.dispatch_status = 'ENQUEUED'
@@ -402,12 +400,12 @@ class DispatchRetryHandlerMixin:
                 notify_dispatch_log_updated(event_id)
             except Exception:
                 P.logger.exception(
-                    'Destination 단계 재실행 등록 후 이력 알림 실패: event_id=%s',
+                    'Destination 실행 동작 재실행 등록 후 이력 알림 실패: event_id=%s',
                     event_id,
                 )
             return {
                 'ret': 'success',
-                'msg': '선택한 Destination 단계부터 후속 단계까지 다시 등록했습니다.',
+                'msg': '선택한 실행 동작과 같은 순서 및 후속 순서의 동작을 다시 등록했습니다.',
             }
         except Exception:
             with F.app.app_context():
@@ -419,7 +417,7 @@ class DispatchRetryHandlerMixin:
             )
             return {
                 'ret': 'danger',
-                'msg': 'Destination 재실행 작업 등록 중 데이터베이스 오류가 발생했습니다.',
+                'msg': '실행 동작 재실행 작업 등록 중 데이터베이스 오류가 발생했습니다.'
             }
 
     @staticmethod
@@ -450,10 +448,10 @@ class DispatchRetryHandlerMixin:
                 ).first()
                 if destination_item is None:
                     db.session.rollback()
-                    return {'ret': 'warning', 'msg': 'Destination 단계를 찾을 수 없습니다.'}
+                    return {'ret': 'warning', 'msg': '실행 동작을 찾을 수 없습니다.'}
                 if destination_item.group_id is None:
                     db.session.rollback()
-                    return {'ret': 'warning', 'msg': '그룹에 속하지 않은 Destination 단계입니다.'}
+                    return {'ret': 'warning', 'msg': '그룹에 속하지 않은 실행 동작입니다.'}
 
                 context_data = log_item.context_data
                 fp_item_id = log_item.fp_item_id
@@ -539,9 +537,9 @@ class DispatchRetryHandlerMixin:
                             'msg': '같은 수동 이벤트의 해당 그룹에 대기 중이거나 실행 중인 작업이 있습니다.',
                         }
 
-                group_steps = [
-                    step.as_dict()
-                    for step in db.session.query(ModelFPDestination).filter(
+                group_destinations = [
+                    group_destination.as_dict()
+                    for group_destination in db.session.query(ModelFPDestination).filter(
                         ModelFPDestination.group_id == group_id,
                     ).order_by(
                         ModelFPDestination.sort_order,
@@ -549,28 +547,25 @@ class DispatchRetryHandlerMixin:
                     ).all()
                 ]
                 start_index = next((
-                    index for index, step in enumerate(group_steps)
-                    if step['id'] == int(destination_id)
+                    index
+                    for index, group_destination in enumerate(group_destinations)
+                    if group_destination['id'] == int(destination_id)
                 ), None)
                 if start_index is None:
                     db.session.rollback()
                     return {
                         'ret': 'warning',
-                        'msg': '그룹에서 재실행할 단계를 찾을 수 없습니다.',
+                        'msg': '실행 계획에서 재실행할 동작을 찾을 수 없습니다.',
                     }
-                failure_steps = [
-                    step
-                    for index, step in enumerate(
-                        group_steps[start_index:], start=start_index,
-                    )
-                    if index == start_index or step.get('enabled')
-                ]
+                retry_destinations = filter_destinations_from_order(
+                    group_destinations, int(destination_id),
+                )
                 persisted = _enqueue_dispatch_group(
                     group_id,
                     fp_item_id,
                     item_override,
                     raw_override,
-                    failure_steps,
+                    retry_destinations,
                     dedupe_key=dedupe_key,
                     start_destination_id=destination_id,
                     force=True,
@@ -594,7 +589,7 @@ class DispatchRetryHandlerMixin:
                 )
             return {
                 'ret': 'success',
-                'msg': '현재 저장된 Destination 설정으로 선택한 단계부터 그룹의 후속 단계를 다시 등록했습니다.',
+                'msg': '현재 저장된 실행 계획으로 선택한 동작과 후속 순서의 동작을 다시 등록했습니다.',
             }
         except Exception:
             with F.app.app_context():

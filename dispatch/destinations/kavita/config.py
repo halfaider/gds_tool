@@ -9,6 +9,8 @@ from ..base_config import (
 class KavitaConfig(BaseDestinationConfig):
     """Kavita 연결 정보와 인증 요청 설정을 관리한다."""
     default_timeout = 60
+    operations = ({'value': 'scan', 'label': '라이브러리 스캔'},)
+    default_operation = 'scan'
     uses_http_templates = False
     request_steps = {
         'authenticate': DEFAULT_REQUEST_FIELDS,

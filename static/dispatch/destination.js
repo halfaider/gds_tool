@@ -1,108 +1,130 @@
 // -----------------------------------------------------------------------------
-// 배포 단계 편집 및 저장
+// 실행 동작의 프로필 선택 및 실행 정책 편집
 // -----------------------------------------------------------------------------
-function format_destination_path_rule(rule) {
-  if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return '';
-  return (rule.from || '') + '|' + (rule.to || '');
-}
+var destination_editor_is_new = false;
 
-function render_server_type_options(selectedType) {
-  var select = $('#destination_server_type');
-  var selected = selectedType || select.val() || 'webhook';
-
+function render_destination_profile_options(selectedProfileId) {
+  var select = $('#destination_profile_id');
   select.empty();
-  preset_options_cache.forEach(function(option) {
+  select.append($('<option>').val('').text('서버 프로필 선택'));
+  profiles_cache.forEach(function(profile) {
     $('<option>')
-      .val(option.server_type)
-      .text(option.label || option.server_type)
+      .val(profile.id)
+      .text(profile.name + ' (' + get_server_type_label(profile.server_type) + ')')
       .appendTo(select);
   });
-  if (!preset_options_cache.some(function(option) {
-    return option.server_type === selected;
-  })) {
-    $('<option>').val(selected).text(selected + ' (프리셋 없음)').appendTo(select);
+  select.val(selectedProfileId == null ? '' : String(selectedProfileId));
+}
+
+function render_destination_operation_options(profileId, selectedOperation) {
+  var profile = profiles_cache.find(function(item) {
+    return Number(item.id) === Number(profileId);
+  });
+  var options = profile
+    ? DispatchDestinations.getOptions(profile.server_type)
+    : {operations: [], default_operation: ''};
+  var operations = options.operations || [];
+  var select = $('#destination_operation');
+  select.empty();
+  if (!operations.length) {
+    select.append(
+      $('<option>').val('').text('서버 프로필을 먼저 선택하세요.'),
+    );
   }
-  select.val(selected);
+  operations.forEach(function(operation) {
+    $('<option>')
+      .val(operation.value)
+      .text(operation.label)
+      .appendTo(select);
+  });
+
+  var operation = selectedOperation || options.default_operation;
+  if (!operations.some(function(item) { return item.value === operation; })) {
+    operation = options.default_operation || (operations[0] && operations[0].value) || '';
+  }
+  select.val(operation);
+  select.prop('disabled', operations.length === 0);
+}
+
+function get_profile_destination_defaults(profileId) {
+  var profile = profiles_cache.find(function(item) {
+    return Number(item.id) === Number(profileId);
+  });
+  var serverType = profile ? profile.server_type : 'webhook';
+  var preset = presets_cache[serverType] || {};
+  var options = DispatchDestinations.getOptions(serverType);
+  var buffer = preset.buffer || {};
+  return {
+    timeout: preset.timeout == null ? options.default_timeout : preset.timeout,
+    rate_limit_count: preset.rate_limit_count == null ? 2 : preset.rate_limit_count,
+    rate_limit_period: preset.rate_limit_period || 1,
+    buffer_strategy: buffer.strategy || options.default_buffer_strategy,
+    buffer_interval: buffer.interval == null
+      ? (preset.buffer_interval == null
+        ? options.default_buffer_interval
+        : preset.buffer_interval)
+      : buffer.interval
+  };
+}
+
+function apply_profile_destination_defaults(profileId) {
+  var defaults = get_profile_destination_defaults(profileId);
+  $('#destination_timeout').val(defaults.timeout == null ? 60 : defaults.timeout);
+  $('#destination_rate_limit_count').val(defaults.rate_limit_count);
+  $('#destination_rate_limit_period').val(defaults.rate_limit_period);
+  $('#destination_buffer_strategy').val(defaults.buffer_strategy || 'batch');
+  $('#destination_buffer_interval').val(defaults.buffer_interval || 0);
 }
 
 function open_destination_modal(destination, groupId) {
   destination = destination || {};
   var selectedGroupId = groupId || destination.group_id || current_group_id;
-  var serverType = destination.server_type || 'webhook';
-  var typeOptions = DispatchDestinations.getOptions(serverType);
-  var serverPreset = presets_cache[serverType] || {};
-  var isNew = !destination.id && !destination._draft_id;
-
+  destination_editor_is_new = !destination.id && !destination._draft_id;
   current_draft_destination_id = destination._draft_id || null;
+
   $('#destination_id').val(current_draft_destination_id ? '' : (destination.id || ''));
   $('#destination_group_id').val(selectedGroupId || '');
-  render_server_type_options(serverType);
+  render_destination_profile_options(destination.profile_id);
+  render_destination_operation_options(
+    destination.profile_id, destination.operation,
+  );
+
   $('#destination_name').val(destination.name || '');
   $('#destination_enabled').bootstrapToggle(destination.enabled !== false ? 'on' : 'off');
-  $('#destination_description').val(destination.description || '');
-  var rulesText = (destination.path_rules || []).map(
-    format_destination_path_rule,
-  ).join('\n');
-  $('#destination_path_rules').val(rulesText);
-  $('#destination_method').val(destination.method || 'POST');
-  $('#destination_url_template').val(destination.url_template || '');
-  $('#destination_headers_template').val(destination.headers_template || '');
-  $('#destination_params_template').val(destination.params_template || '');
-  $('#destination_body_type').val(destination.body_type || 'json');
-  $('#destination_body_template').val(destination.body_template || '');
-  $('#destination_timeout').val(
-    destination.timeout == null ? typeOptions.default_timeout : destination.timeout
-  );
-  $('#destination_verify_ssl').bootstrapToggle(destination.verify_ssl !== false ? 'on' : 'off');
-  $('#destination_rate_limit_count').val(
-    destination.rate_limit_count == null
-      ? (serverPreset.rate_limit_count == null ? 2 : serverPreset.rate_limit_count)
-      : destination.rate_limit_count
-  );
-  $('#destination_rate_limit_period').val(
-    destination.rate_limit_period || serverPreset.rate_limit_period || 1
-  );
-
-  var serverConfig = destination.server_config || {};
-  var requestSettings = serverConfig.request_settings || {};
-  if (Object.keys(requestSettings).length) {
-    $('#destination_headers_template').val(
-      requestSettings.headers_template || destination.headers_template || ''
-    );
-    $('#destination_params_template').val(
-      requestSettings.params_template || destination.params_template || ''
-    );
-    $('#destination_body_template').val(
-      requestSettings.body_template || destination.body_template || ''
-    );
+  if (destination.buffer) {
+    $('#destination_buffer_strategy').val(destination.buffer.strategy || 'batch');
+    $('#destination_buffer_interval').val(destination.buffer.interval == null ? 0 : destination.buffer.interval);
   }
 
-  var bufferConfig = serverConfig.buffer || destination.buffer || {};
-  $('#destination_buffer_strategy').val(
-    bufferConfig.strategy || typeOptions.default_buffer_strategy
-  );
-  $('#destination_buffer_interval').val(
-    bufferConfig.interval == null
-      ? typeOptions.default_buffer_interval
-      : bufferConfig.interval
-  );
-  var connection = serverConfig.connection || {};
-  $('#destination_url_template').val(
-    connection.url || destination.url_template || ''
-  );
-
-  var destinationImplementation = DispatchDestinations.resolve(serverType);
-  destinationImplementation.load(destination, serverPreset);
-  if (isNew) {
-    apply_destination_preset(serverType);
-  } else {
-    destinationImplementation.updateFields();
+  if (destination.profile_id) {
+    var profileDefaults = get_profile_destination_defaults(destination.profile_id);
+    $('#destination_timeout').val(
+      destination.timeout == null ? profileDefaults.timeout : destination.timeout
+    );
+    $('#destination_rate_limit_count').val(
+      destination.rate_limit_count == null
+        ? profileDefaults.rate_limit_count
+        : destination.rate_limit_count
+    );
+    $('#destination_rate_limit_period').val(
+      destination.rate_limit_period == null
+        ? profileDefaults.rate_limit_period
+        : destination.rate_limit_period
+    );
+    if (!destination.buffer) {
+      $('#destination_buffer_strategy').val(profileDefaults.buffer_strategy || 'batch');
+      $('#destination_buffer_interval').val(profileDefaults.buffer_interval || 0);
+    }
+  } else if (profiles_cache.length) {
+    $('#destination_profile_id').val(String(profiles_cache[0].id));
+    apply_profile_destination_defaults(profiles_cache[0].id);
+    render_destination_operation_options(profiles_cache[0].id, null);
   }
 
   $('#destinationEditorTitle').text(
     destination.id || current_draft_destination_id
-      ? '배포 단계 수정'
-      : '배포 단계 추가'
+      ? '실행 동작 수정'
+      : '실행 동작 추가'
   );
   $('#destinationEditor').show();
   $('#destinationEditor')[0].scrollIntoView({
@@ -111,147 +133,94 @@ function open_destination_modal(destination, groupId) {
   });
 }
 
-function apply_destination_preset(serverType) {
-  var preset = presets_cache[serverType] || {};
-  var typeOptions = DispatchDestinations.getOptions(serverType);
-  $('#destination_method').val(preset.method || 'POST');
-  $('#destination_url_template').val(preset.url_template || '');
-  $('#destination_headers_template').val(preset.headers_template || '');
-  $('#destination_params_template').val(preset.params_template || '');
-  $('#destination_body_type').val(preset.body_type || 'json');
-  $('#destination_body_template').val(preset.body_template || '');
-  $('#destination_timeout').val(
-    preset.timeout == null ? typeOptions.default_timeout : preset.timeout
-  );
-  $('#destination_rate_limit_count').val(
-    preset.rate_limit_count == null ? 2 : preset.rate_limit_count
-  );
-  $('#destination_rate_limit_period').val(preset.rate_limit_period || 1);
-
-  var buffer = preset.buffer || {};
-  $('#destination_buffer_strategy').val(
-    buffer.strategy || typeOptions.default_buffer_strategy
-  );
-  $('#destination_buffer_interval').val(
-    buffer.interval == null
-      ? (preset.buffer_interval == null
-        ? typeOptions.default_buffer_interval
-        : preset.buffer_interval)
-      : buffer.interval
-  );
-  var pathRules = Array.isArray(preset.path_rules) ? preset.path_rules : [];
-  $('#destination_path_rules').val(
-    pathRules.map(format_destination_path_rule).join('\n')
-  );
-
-  var destinationImplementation = DispatchDestinations.resolve(serverType);
-  destinationImplementation.applyPreset(preset);
-  destinationImplementation.updateFields();
-}
-
-function collect_destination_path_rules() {
-  return $('#destination_path_rules').val().split('\n').reduce(function(rules, line) {
-    line = line.trim();
-    if (!line || line.indexOf('|') === -1) return rules;
-
-    var parts = line.split('|');
-    rules.push({
-      from: parts[0].trim(),
-      to: parts.slice(1).join('|').trim()
-    });
-    return rules;
-  }, []);
-}
-
-function build_destination_server_config(typeSettings) {
-  var settings = typeSettings || {};
-  return {
-    connection: {
-      url: $('#destination_url_template').val()
-    },
-    options: settings.options || {}
-  };
-}
-
 function save_pending_draft_destinations(callback) {
   if (!current_group_id || !draft_destinations.length) {
     if (typeof callback === 'function') callback(true);
     return;
   }
 
-  var step = draft_destinations[0];
-  var payload = $.extend({}, step, {
+  var destination = draft_destinations[0];
+  var orderInput = $('#execution_plan_container .destination-order-input').filter(function() {
+    return String($(this).data('id')) === String(destination._draft_id);
+  }).first();
+  var requestedOrder = Number(orderInput.val());
+  var payload = $.extend({}, destination, {
     id: null,
-    group_id: current_group_id
+    group_id: current_group_id,
+    sort_order: orderInput.length && Number.isInteger(requestedOrder)
+      ? requestedOrder
+      : destination.sort_order
   });
   delete payload._draft_id;
 
-  globalSendCommandPage('dispatch_save', JSON.stringify(payload), null, null, function(ret){
+  globalSendCommandPage('dispatch_save', JSON.stringify(payload), null, null, function(ret) {
     if (ret.ret === 'success') {
       draft_destinations.shift();
       save_pending_draft_destinations(callback);
       return;
     }
-    notify(
-      ret.msg || '배포 단계 저장에 실패했습니다.',
-      ret.ret === 'warning' ? 'warning' : 'danger'
-    );
     if (typeof callback === 'function') callback(false);
   });
 }
 
+function get_next_group_destination_order() {
+  var groupItem = groups_cache.find(function(item) {
+    return String(item.id) === String(current_group_id);
+  });
+  var orders = (groupItem && groupItem.destinations || []).map(function(item) {
+    return Number(item.sort_order || 0);
+  });
+  draft_destinations.forEach(function(item) {
+    orders.push(Number(item.sort_order || 0));
+  });
+  return (orders.length ? Math.max.apply(null, orders) : -1) + 1;
+}
+
 function reopen_current_group() {
   if (!current_group_id) return;
-  load_destinations(function(){
-    var groupItem = groups_cache.find(function(item){
+  load_destinations(function() {
+    var groupItem = groups_cache.find(function(item) {
       return String(item.id) === String(current_group_id);
     });
-    if (groupItem) render_group_steps(groupItem);
+    if (groupItem) render_execution_plan(groupItem);
   });
 }
 
-// -----------------------------------------------------------------------------
-// 단계 편집 이벤트
-// -----------------------------------------------------------------------------
-$('#destination_server_type').on('change', function() {
-  apply_destination_preset($(this).val());
+$('#destination_profile_id').on('change', function() {
+  render_destination_operation_options(
+    $(this).val(), $('#destination_operation').val(),
+  );
+  if (destination_editor_is_new) {
+    apply_profile_destination_defaults($(this).val());
+  }
 });
 
 $('#save_destination_btn').on('click', function() {
-  var serverType = $('#destination_server_type').val();
-  var destinationImplementation = DispatchDestinations.resolve(serverType);
-  if (!destinationImplementation.validate()) return;
+  var profileId = Number($('#destination_profile_id').val());
+  var selectedProfile = profiles_cache.find(function(item) {
+    return Number(item.id) === profileId;
+  });
+  if (!profileId || !selectedProfile) {
+    notify('서버 프로필을 선택하세요. 먼저 서버 프로필을 등록해야 합니다.', 'warning');
+    return;
+  }
 
-  var typeSettings = destinationImplementation.collect() || {};
-  var preset = presets_cache[serverType] || {};
   var payload = {
     id: $('#destination_id').val() || null,
     group_id: $('#destination_group_id').val(),
+    profile_id: profileId,
+    server_type: selectedProfile.server_type,
+    profile_name: selectedProfile.name,
+    operation: $('#destination_operation').val() || '',
     enabled: $('#destination_enabled').is(':checked'),
     name: $('#destination_name').val(),
-    server_type: serverType,
-    description: $('#destination_description').val(),
-    path_rules: collect_destination_path_rules(),
-    method: $('#destination_method').val(),
-    url_template: $('#destination_url_template').val(),
-    headers_template: $('#destination_headers_template').val(),
-    params_template: $('#destination_params_template').val(),
-    body_type: $('#destination_body_type').val(),
-    body_template: $('#destination_body_template').val(),
-    timeout: parseInt(
-      $('#destination_timeout').val() ||
-      String(preset.timeout == null ? DispatchDestinations.getOptions(serverType).default_timeout : preset.timeout),
-      10
-    ),
-    verify_ssl: $('#destination_verify_ssl').is(':checked'),
+    timeout: parseInt($('#destination_timeout').val() || '0', 10),
+    rate_limit_count: parseInt($('#destination_rate_limit_count').val() || '0', 10),
+    rate_limit_period: parseInt($('#destination_rate_limit_period').val() || '1', 10),
     buffer: {
       strategy: $('#destination_buffer_strategy').val() || 'batch',
       interval: parseFloat($('#destination_buffer_interval').val() || '0')
-    },
-    rate_limit_count: parseInt($('#destination_rate_limit_count').val() || '0', 10),
-    rate_limit_period: parseInt($('#destination_rate_limit_period').val() || '1', 10),
-    request_settings: collect_request_settings(),
-    server_config: build_destination_server_config(typeSettings)
+    }
   };
 
   if (!current_group_id || current_draft_destination_id || (draft_destinations.length && !payload.id)) {
@@ -264,6 +233,7 @@ $('#save_destination_btn').on('click', function() {
       if (draftIndex >= 0) draft_destinations[draftIndex] = draft;
     } else {
       draft._draft_id = 'draft_' + (++draft_destination_seq);
+      draft.sort_order = get_next_group_destination_order();
       draft_destinations.push(draft);
     }
     current_draft_destination_id = null;
@@ -271,7 +241,7 @@ $('#save_destination_btn').on('click', function() {
     var groupItem = groups_cache.find(function(item) {
       return String(item.id) === String(current_group_id);
     });
-    render_group_steps(groupItem || {destinations: []});
+    render_execution_plan(groupItem || {destinations: []});
     return;
   }
 
@@ -282,87 +252,54 @@ $('#save_destination_btn').on('click', function() {
         var groupItem = groups_cache.find(function(item) {
           return String(item.id) === String(current_group_id);
         });
-        if (groupItem) render_group_steps(groupItem);
+        if (groupItem) render_execution_plan(groupItem);
       });
     }
   });
 });
 
-$('body').on('click', '.step-edit-btn', function(){
+$('body').on('click', '.destination-edit-btn', function() {
   var destinationId = String($(this).data('id'));
-  var step = destinations_cache.find(function(item){ return String(item.id) === destinationId; });
-  if (!step) {
-    step = draft_destinations.find(function(item){ return item._draft_id === destinationId; });
+  var destination = destinations_cache.find(function(item) {
+    return String(item.id) === destinationId;
+  });
+  if (!destination) {
+    destination = draft_destinations.find(function(item) {
+      return item._draft_id === destinationId;
+    });
   }
-  open_destination_modal(step, current_group_id);
+  open_destination_modal(destination, current_group_id);
 });
 
-function reorder_group_steps(destinationId, direction) {
-  var draftIndex = draft_destinations.findIndex(function(item){ return item._draft_id === String(destinationId); });
-  if (draftIndex >= 0) {
-    var draftNextIndex = draftIndex + direction;
-    if (draftNextIndex < 0 || draftNextIndex >= draft_destinations.length) return;
-    var draftTemp = draft_destinations[draftIndex];
-    draft_destinations[draftIndex] = draft_destinations[draftNextIndex];
-    draft_destinations[draftNextIndex] = draftTemp;
-    var existingGroup = groups_cache.find(function(item){ return String(item.id) === String(current_group_id); });
-    render_group_steps(existingGroup || {destinations: []});
-    return;
-  }
-  if (!current_group_id) return;
-  var groupItem = groups_cache.find(function(item){ return String(item.id) === String(current_group_id); });
-  if (!groupItem) return;
-  var ids = (groupItem.destinations || []).map(function(item){ return item.id; });
-  var index = ids.indexOf(Number(destinationId));
-  var nextIndex = index + direction;
-  if (index < 0 || nextIndex < 0 || nextIndex >= ids.length) return;
-  var temp = ids[index];
-  ids[index] = ids[nextIndex];
-  ids[nextIndex] = temp;
-  globalSendCommandPage('dispatch_reorder', JSON.stringify({
-    group_id: current_group_id,
-    ids: ids
-  }), null, null, function(ret){
-    if (ret.ret === 'success') {
-      var orderedSteps = ids.map(function(id){
-        return groupItem.destinations.find(function(item){ return Number(item.id) === id; });
-      }).filter(Boolean);
-      groupItem.destinations = orderedSteps;
-      render_group_steps(groupItem);
-      render_destination_table();
-      load_destinations();
-    }
-  });
-}
-
-$('body').on('click', '.step-up-btn', function(){ reorder_group_steps($(this).data('id'), -1); });
-$('body').on('click', '.step-down-btn', function(){ reorder_group_steps($(this).data('id'), 1); });
-
-$('body').on('click', '.step-del-btn', function(){
+$('body').on('click', '.destination-delete-btn', function() {
   var destinationId = String($(this).data('id'));
-  var draftIndex = draft_destinations.findIndex(function(item){ return item._draft_id === destinationId; });
+  var draftIndex = draft_destinations.findIndex(function(item) {
+    return item._draft_id === destinationId;
+  });
   if (draftIndex >= 0) {
     draft_destinations.splice(draftIndex, 1);
-    var groupItem = groups_cache.find(function(item){
+    var groupItem = groups_cache.find(function(item) {
       return String(item.id) === String(current_group_id);
     });
-    render_group_steps(groupItem || {destinations: []});
+    render_execution_plan(groupItem || {destinations: []});
     return;
   }
-  var step = destinations_cache.find(function(item){ return String(item.id) === destinationId; });
+  var destination = destinations_cache.find(function(item) {
+    return String(item.id) === destinationId;
+  });
   open_action_confirm(
-    '단계 삭제 확인',
-    '이 실행 단계를 그룹에서 삭제하시겠습니까?',
-    step ? step.name : '배포 ID: ' + destinationId,
-    '삭제한 단계 설정은 복구할 수 없습니다.',
-    function(){
-      globalSendCommandPage('dispatch_delete', destinationId, null, null, function(ret){
+    '실행 동작 삭제 확인',
+    '이 실행 동작을 그룹에서 삭제하시겠습니까?',
+    destination ? destination.name : '배포 ID: ' + destinationId,
+    '삭제한 실행 동작 설정은 복구할 수 없습니다.',
+    function() {
+      globalSendCommandPage('dispatch_delete', destinationId, null, null, function(ret) {
         if (ret.ret === 'success') reopen_current_group();
       });
     }
   );
 });
 
-$('#close_destination_editor_btn').on('click', function(){
+$('#close_destination_editor_btn').on('click', function() {
   $('#destinationEditor').hide();
 });

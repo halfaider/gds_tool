@@ -3,7 +3,11 @@
 from typing import Any
 
 from ...setup import F
-from ..persistence.models import ModelFPDestination, ModelFPDispatchGroup
+from ..persistence.models import (
+    ModelFPDestination,
+    ModelFPDispatchGroup,
+    ModelFPServerProfile,
+)
 from .history import DispatchHistoryHandlerMixin
 from .retry import DispatchRetryHandlerMixin
 from .settings import DispatchSettingsHandlerMixin
@@ -27,6 +31,8 @@ class FPDispatchHandler(
 
     _COMMAND_HANDLERS: dict[str, str] = {
         'dispatch_list': '_handle_dispatch_list',
+        'profile_save': '_handle_profile_save',
+        'profile_delete': '_handle_profile_delete',
         'group_save': '_handle_group_save',
         'group_toggle': '_handle_group_toggle',
         'group_delete': '_handle_group_delete',
@@ -65,35 +71,37 @@ class FPDispatchHandler(
         return value
 
     @staticmethod
+    def _serialize_server_profile(item: ModelFPServerProfile) -> dict[str, Any]:
+        """서버 프로필을 인증 정보가 제거된 응답 데이터로 변환한다."""
+        data = item.as_dict()
+        server_config = FPDispatchHandler._sanitize_server_config(
+            data.get('server_config') or {},
+        )
+        connection = server_config.get('connection')
+        if isinstance(connection, dict) and connection.get('url'):
+            connection['url'] = mask_sensitive_url(connection['url'])
+        request_settings = server_config.get('request_settings')
+        if isinstance(request_settings, dict):
+            for field in ('headers_template', 'params_template', 'body_template'):
+                if request_settings.get(field):
+                    request_settings[field] = mask_sensitive_template(
+                        request_settings[field],
+                    )
+        data['server_config'] = server_config
+        if data.get('url_template'):
+            data['url_template'] = mask_sensitive_url(data['url_template'])
+        for field in ('headers_template', 'params_template', 'body_template'):
+            if data.get(field):
+                data[field] = mask_sensitive_template(data[field])
+        return data
+
+    @staticmethod
     def _serialize_destination(item: ModelFPDestination) -> dict[str, Any]:
         """Destination 모델을 인증 정보가 제거된 응답 데이터로 변환한다."""
         data = item.as_dict()
-        server_config = data.get('server_config')
-        if isinstance(server_config, dict):
-            server_config = FPDispatchHandler._sanitize_server_config(
-                server_config,
-            )
-            connection = server_config.get('connection')
-            if isinstance(connection, dict) and connection.get('url'):
-                connection['url'] = mask_sensitive_url(connection['url'])
-            request_settings = server_config.get('request_settings')
-            if isinstance(request_settings, dict):
-                for field in (
-                    'headers_template', 'params_template', 'body_template',
-                ):
-                    if request_settings.get(field):
-                        request_settings[field] = mask_sensitive_template(
-                            request_settings[field],
-                        )
-            data['server_config'] = server_config
-
-        if data.get('url_template'):
-            data['url_template'] = mask_sensitive_url(data['url_template'])
-        for field in (
-            'headers_template', 'params_template', 'body_template',
-        ):
-            if data.get(field):
-                data[field] = mask_sensitive_template(data[field])
+        profile = item.profile
+        data['server_type'] = profile.server_type if profile else None
+        data['profile_name'] = profile.name if profile else ''
         return data
 
     @staticmethod
@@ -111,7 +119,7 @@ class FPDispatchHandler(
     def _handle_dispatch_list(
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
-        """Destination 그룹과 단계 목록을 조회한다."""
+        """배포 그룹과 실행 동작 목록을 조회한다."""
         with F.app.app_context():
             groups_data = []
             all_destinations = []
@@ -123,6 +131,10 @@ class FPDispatchHandler(
                 ]
                 all_destinations.extend(group_data['destinations'])
                 groups_data.append(group_data)
+            profiles_data = [
+                FPDispatchHandler._serialize_server_profile(item)
+                for item in ModelFPServerProfile.get_all()
+            ]
 
         presets = get_destination_presets()
         preset_options = get_destination_ui_options(presets)
@@ -130,6 +142,7 @@ class FPDispatchHandler(
             'ret': 'success',
             'groups': groups_data,
             'data': all_destinations,
+            'profiles': profiles_data,
             'presets': presets,
             'preset_options': preset_options,
         }

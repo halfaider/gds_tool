@@ -14,7 +14,11 @@ from ....setup import F, P, db
 from ...destinations.discord.dispatcher import DiscordDispatcher
 from .discord import _discord_dispatch_worker_loop
 from ..dispatch import dispatch_event
-from ..orchestrator import _run_dispatch_group, _run_dispatch_group_batch
+from ..orchestrator import (
+    DispatchBatchOutcomeError,
+    _run_dispatch_group,
+    _run_dispatch_group_batch,
+)
 from ..queue import (
     DispatchDeferred,
     _claim_dispatch_job,
@@ -62,6 +66,7 @@ def _execute_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
                 job['raw_data'],
                 start_destination_id=current_destination_id or job['start_destination_id'],
                 destination_ids=job.get('destination_ids'),
+                destination_orders=job.get('destination_orders'),
                 job_id=job['id'],
                 worker_id=worker_id,
                 retry_destination_id=current_destination_id,
@@ -69,6 +74,26 @@ def _execute_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
             )
         for batch_job in batch_jobs:
             _finish_dispatch_job(batch_job, worker_id)
+    except DispatchBatchOutcomeError as outcome:
+        for batch_job in batch_jobs:
+            job_id = int(batch_job['id'])
+            try:
+                if outcome.deferred is not None:
+                    # 같은 실행 순서의 다른 동작이 대기 중이면 오류 작업도 함께 보류한다.
+                    # 재개 시 미완료 동작을 다시 확인한 뒤 최종 실패 여부를 결정한다.
+                    _defer_dispatch_job(
+                        batch_job, worker_id, outcome.deferred,
+                    )
+                else:
+                    _finish_dispatch_job(
+                        batch_job,
+                        worker_id,
+                        error=outcome.errors.get(job_id),
+                    )
+            except Exception:
+                P.logger.exception(
+                    'Failed to finalize buffered job=%s', job_id,
+                )
     except DispatchDeferred as deferred:
         for batch_job in batch_jobs:
             try:

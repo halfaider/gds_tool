@@ -33,6 +33,8 @@
     }) || {
       server_type: serverType,
       destination_ui_type: 'default',
+      operations: [],
+      default_operation: '',
       default_timeout: 60,
       default_buffer_strategy: 'batch',
       default_buffer_interval: 0

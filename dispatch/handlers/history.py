@@ -35,8 +35,7 @@ class DispatchHistoryHandlerMixin:
             'search': 'fp_dispatch_log_search',
         }
         allowed_statuses = (
-            'all', 'PENDING', 'RUNNING', 'RATE_LIMIT_CHECK',
-            'SUCCESS', 'PARTIAL', 'FAILED',
+            'all', 'PENDING', 'RUNNING', 'SUCCESS', 'PARTIAL', 'FAILED',
         )
         allowed_modes = ('all', 'VOD', 'MOVIE', 'AV', 'USER')
         allowed_scan_modes = ('all', 'ADD', 'REMOVE_FILE', 'REMOVE_FOLDER', 'REFRESH')
@@ -112,7 +111,7 @@ class DispatchHistoryHandlerMixin:
 
         return {
             'ret': 'warning',
-            'msg': '지원하지 않는 Destination 이력 상태 명령입니다.',
+            'msg': '지원하지 않는 배포 실행 이력 상태 명령입니다.',
         }
 
     @staticmethod

@@ -27,6 +27,7 @@ def _render_discord_request(
 ) -> dict[str, Any]:
     """Discord Webhook의 고정 요청 형식을 적용하고 사용자 입력을 렌더링한다."""
     normalized_destination = dict(destination_dict)
+    # Discord Webhook은 프로필에 저장된 메서드·Body 형식과 무관하게 POST JSON을 사용한다.
     normalized_destination['method'] = 'POST'
     normalized_destination['body_type'] = 'json'
     server_config = normalized_destination.get('server_config') or {}

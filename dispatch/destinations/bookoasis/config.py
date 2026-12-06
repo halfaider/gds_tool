@@ -134,6 +134,8 @@ class BookOasisConfig(BaseDestinationConfig):
     """BookOasis의 웹훅 토큰과 라이브러리 매핑을 정규화한다."""
     destination_ui_type = 'bookoasis'
     default_timeout = 60
+    operations = ({'value': 'scan', 'label': '라이브러리 스캔'},)
+    default_operation = 'scan'
     uses_http_templates = False
     supports_buffering = True
     request_steps = {'scan': STANDARD_REQUEST_FIELDS}

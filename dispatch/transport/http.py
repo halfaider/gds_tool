@@ -1,6 +1,7 @@
 import json
 import re
 import time
+from copy import deepcopy
 from email.utils import parsedate_to_datetime
 from http import HTTPStatus
 from typing import Any
@@ -16,6 +17,7 @@ __all__ = [
     'restore_sensitive_url',
     'mask_sensitive_template',
     'restore_sensitive_template',
+    'restore_sanitized_server_config',
     'mask_sensitive_text',
     'format_dispatch_error',
     'read_response_limited',
@@ -79,6 +81,55 @@ def _is_sensitive_key(key: Any) -> bool:
     if normalized in SENSITIVE_HEADER_KEYS or normalized in ('auth', 'session', 'jwt'):
         return True
     return any(part in normalized for part in SENSITIVE_KEY_PARTS)
+
+
+def restore_sanitized_server_config(
+    sanitized: Any,
+    original: Any,
+) -> Any:
+    """마스킹된 서버 설정의 비밀값을 기존 설정에서 재귀적으로 복원한다."""
+    if isinstance(sanitized, dict):
+        original_values = original if isinstance(original, dict) else {}
+        restored = {}
+        configured_fields = {}
+
+        for key, value in sanitized.items():
+            if isinstance(key, str) and key.endswith('_configured'):
+                sensitive_key = key[:-len('_configured')]
+                if _is_sensitive_key(sensitive_key):
+                    configured_fields[sensitive_key] = value is True
+                    continue
+
+            restored[key] = restore_sanitized_server_config(
+                value,
+                original_values.get(key),
+            )
+
+        for sensitive_key, is_configured in configured_fields.items():
+            if not is_configured:
+                continue
+            provided_secret = restored.get(sensitive_key)
+            if provided_secret is not None and not (
+                isinstance(provided_secret, str) and not provided_secret.strip()
+            ):
+                continue
+            original_secret = original_values.get(sensitive_key)
+            if original_secret:
+                restored[sensitive_key] = deepcopy(original_secret)
+
+        return restored
+
+    if isinstance(sanitized, list):
+        original_values = original if isinstance(original, list) else []
+        return [
+            restore_sanitized_server_config(
+                value,
+                original_values[index] if index < len(original_values) else None,
+            )
+            for index, value in enumerate(sanitized)
+        ]
+
+    return sanitized
 
 
 def _mask_unstructured_text(text: str) -> str:

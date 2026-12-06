@@ -15,6 +15,7 @@ from ...socketio_batch import notify_dispatch_socket_event
 from ..config.conditions import ConditionEvaluator
 from ..destinations.registry import get_dispatcher
 from ..config.presets import get_destination_presets
+from ..config.profile import resolve_destination_config
 from .events import notify_dispatch_log_updated
 from .queue import _enqueue_dispatch_group
 
@@ -22,7 +23,7 @@ from .queue import _enqueue_dispatch_group
 def find_matching_dispatch_groups(
     item_dict: dict[str, Any], raw_data: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """그룹 조건을 평가하고 활성화된 내부 단계를 등록 순서대로 반환한다."""
+    """그룹 조건을 평가하고 활성화된 실행 동작을 계획 순서대로 반환한다."""
     app_context = nullcontext() if has_app_context() else F.app.app_context()
     with app_context:
         groups = db.session.query(ModelFPDispatchGroup).filter(
@@ -30,16 +31,13 @@ def find_matching_dispatch_groups(
         ).order_by(ModelFPDispatchGroup.id).all()
         group_dicts = [item.as_dict() for item in groups]
         steps_by_group = {
-            item.id: [
-                step.as_dict()
-                for step in db.session.query(ModelFPDestination).filter(
-                    ModelFPDestination.group_id == item.id,
-                    ModelFPDestination.enabled == True,
-                ).order_by(
-                    ModelFPDestination.sort_order,
-                    ModelFPDestination.id,
-                ).all()
-            ]
+            item.id: db.session.query(ModelFPDestination).filter(
+                ModelFPDestination.group_id == item.id,
+                ModelFPDestination.enabled == True,
+            ).order_by(
+                ModelFPDestination.sort_order,
+                ModelFPDestination.id,
+            ).all()
             for item in groups
         }
 
@@ -48,7 +46,11 @@ def find_matching_dispatch_groups(
     for group_item in group_dicts:
         if not ConditionEvaluator.evaluate(group_item.get('conditions'), context_fields):
             continue
-        steps = steps_by_group.get(group_item['id']) or []
+        step_rows = steps_by_group.get(group_item['id']) or []
+        steps = [
+            resolve_destination_config(step.as_dict(), step.profile.as_dict())
+            for step in step_rows
+        ]
         if steps:
             matched.append({'group': group_item, 'destinations': steps})
     return matched
@@ -257,7 +259,7 @@ def dispatch_event(
 def simulate_manual_inject(
     item_dict: dict[str, Any], raw_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """수동 주입 데이터에 대해 실제 발송 없이 그룹 조건과 단계별 설정을 확인한다."""
+    """수동 주입 데이터로 실제 발송 없이 그룹 조건과 실행 동작별 설정을 확인한다."""
     matched_groups = find_matching_dispatch_groups(item_dict, raw_data)
     context = ConditionEvaluator.extract_context_fields(item_dict, raw_data)
     presets = get_destination_presets()

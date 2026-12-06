@@ -14,6 +14,7 @@ from ..persistence.models import (
     ModelFPDispatchGroup,
     ModelFPDispatchJob,
     ModelFPDispatchLog,
+    ModelFPServerProfile,
 )
 from ..persistence.transaction import begin_write_transaction
 from ...model import ModelFPItem
@@ -24,17 +25,21 @@ from ..transport.http import (
     mask_sensitive_url,
 )
 from ..config.presets import get_destination_presets
+from ..config.profile import resolve_destination_config
 from .events import notify_dispatch_log_updated
 from ..persistence.logs import save_dispatch_log_in_transaction
 from ..destinations.registry import get_dispatcher
 from ..domain.paths import get_folder_buffer_key
 from ..domain.queue import DispatchQueuePolicy
+from ..domain.plan import snapshot_destination_orders
 from ..domain.status import DEDICATED_QUEUE_STAGES, RATE_LIMIT_EXECUTION_STAGE
 from .buffer import (
-    DEBOUNCE_MAX_WAIT_SECONDS,
+    create_buffer_stage_state,
     get_active_buffer_settings,
-    get_buffer_available_time,
+    get_buffer_deadline,
     get_buffer_settings,
+    get_next_buffer_deadline,
+    normalize_buffer_stage_state,
 )
 
 
@@ -139,7 +144,7 @@ def _set_dispatch_job_progress(
     destination_id: int | None,
     stage: str,
 ) -> None:
-    """현재 작업이 소유한 Destination 단계와 실행 상태를 갱신한다."""
+    """현재 작업이 소유한 실행 동작과 내부 실행 상태를 갱신한다."""
     if job_id is None or worker_id is None:
         return
     with F.app.app_context():
@@ -151,7 +156,7 @@ def _set_dispatch_job_progress(
         if job is None:
             db.session.rollback()
             raise RuntimeError(
-                f'Destination 작업 소유권을 잃어 실행 단계를 갱신할 수 없습니다. job_id={job_id}'
+                f'Destination 작업 소유권을 잃어 내부 실행 상태를 갱신할 수 없습니다. job_id={job_id}'
             )
         if job.current_destination_id != destination_id:
             job.action_attempts = 0
@@ -161,6 +166,56 @@ def _set_dispatch_job_progress(
         fp_item_id = job.fp_item_id
         db.session.commit()
     notify_dispatch_log_updated(fp_item_id)
+
+
+def _prepare_dispatch_buffer_plan_order_state(
+    jobs: list[dict[str, Any]],
+    worker_id: str,
+    order: int,
+) -> dict[str, str]:
+    """실행 계획 순서의 Batch·Debounce 기준 시각을 복원하거나 최초 생성한다."""
+    now = datetime.now()
+    order_key = str(int(order))
+    existing_states = [
+        normalize_buffer_stage_state(
+            (job.get('buffer_state') or {}).get(order_key),
+            job.get('created_time') or now,
+        )
+        for job in jobs
+        if (job.get('buffer_state') or {}).get(order_key)
+    ]
+    if existing_states:
+        batch_started = min(
+            datetime.fromisoformat(state['batch_started'])
+            for state in existing_states
+        )
+        debounce_updated = max(
+            datetime.fromisoformat(state['debounce_updated'])
+            for state in existing_states
+        )
+    else:
+        batch_started = now
+        debounce_updated = now
+    state = create_buffer_stage_state(batch_started, debounce_updated)
+
+    job_ids = [int(job['id']) for job in jobs]
+    with F.app.app_context():
+        rows = db.session.query(ModelFPDispatchJob).filter(
+            ModelFPDispatchJob.id.in_(job_ids),
+            ModelFPDispatchJob.status == 'RUNNING',
+            ModelFPDispatchJob.worker_id == worker_id,
+        ).all()
+        for row in rows:
+            buffer_state = dict(row.buffer_state or {})
+            buffer_state[order_key] = state
+            row.buffer_state = buffer_state
+        db.session.commit()
+
+    for job in jobs:
+        buffer_state = dict(job.get('buffer_state') or {})
+        buffer_state[order_key] = state
+        job['buffer_state'] = buffer_state
+    return state
 
 
 def _record_dispatch_failure(
@@ -174,6 +229,14 @@ def _record_dispatch_failure(
     event_id = item_dict.get('id')
     raw_snapshot = raw_data if isinstance(raw_data, dict) else item_dict.get('data', {})
     try:
+        with F.app.app_context():
+            profile = ModelFPServerProfile.get_by_id(
+                int(destination_dict.get('profile_id') or 0),
+            )
+            if profile is not None:
+                destination_dict = resolve_destination_config(
+                    destination_dict, profile.as_dict(),
+                )
         dispatcher = get_dispatcher(destination_dict, get_destination_presets())
         request_fields = dispatcher.get_failure_log_fields(destination_dict)
     except Exception:
@@ -264,9 +327,10 @@ def _enqueue_dispatch_group(
                     db.session.commit()
                 return True
 
-            if db.session.query(ModelFPDispatchGroup.id).filter(
+            group = db.session.query(ModelFPDispatchGroup).filter(
                 ModelFPDispatchGroup.id == int(group_id)
-            ).first() is None:
+            ).first()
+            if group is None:
                 raise RuntimeError(
                     f'Destination 그룹을 찾을 수 없습니다. group_id={group_id}'
                 )
@@ -276,31 +340,44 @@ def _enqueue_dispatch_group(
                 for step in (failure_steps or [])
                 if step.get('id') is not None
             ]
-            existing_step_ids = {
+            existing_destination_ids = {
                 row[0]
                 for row in db.session.query(ModelFPDestination.id).filter(
                     ModelFPDestination.id.in_(snapshot_ids)
                 ).all()
             } if snapshot_ids else set()
-            missing_step_ids = [
-                step_id for step_id in snapshot_ids
-                if step_id not in existing_step_ids
+            missing_destination_ids = [
+                destination_id for destination_id in snapshot_ids
+                if destination_id not in existing_destination_ids
             ]
-            if missing_step_ids:
+            if missing_destination_ids:
                 raise RuntimeError(
-                    '접수하려는 Destination 단계가 삭제되었습니다. '
-                    f'destination_ids={missing_step_ids}'
+                    '접수하려는 실행 동작이 삭제되었습니다. '
+                    f'destination_ids={missing_destination_ids}'
                 )
 
             now = datetime.now()
-            buffer_settings = []
-            if failure_steps and not force and start_destination_id is None:
-                first_step_buffer = get_buffer_settings(failure_steps[0])
-                if first_step_buffer['interval'] > 0:
-                    buffer_settings = [first_step_buffer]
+            destination_orders = snapshot_destination_orders(failure_steps)
+            first_order = min(destination_orders.values(), default=None)
+            first_stage_steps = [
+                step for step in failure_steps
+                if destination_orders.get(str(step.get('id'))) == first_order
+            ]
+            first_stage_settings = [
+                get_buffer_settings(step) for step in first_stage_steps
+            ]
+            active_first_stage_settings = [
+                item for item in first_stage_settings if item['interval'] > 0
+            ]
+            has_debounce = any(
+                item['strategy'] == 'debounce'
+                for item in active_first_stage_settings
+            )
             folder_key = get_folder_buffer_key(item_dict)
+            buffer_state = {}
+            available_time = now
             pending_batch_jobs = []
-            if buffer_settings and folder_key:
+            if active_first_stage_settings and folder_key and not force:
                 pending_rows = db.session.query(ModelFPDispatchJob).filter(
                     ModelFPDispatchJob.group_id == int(group_id),
                     ModelFPDispatchJob.status == 'PENDING',
@@ -311,7 +388,10 @@ def _enqueue_dispatch_group(
                 ).order_by(ModelFPDispatchJob.created_time).all()
                 matching_destination_rows = [
                     row for row in pending_rows
-                    if list(row.destination_ids or []) == snapshot_ids
+                    if (
+                        list(row.destination_ids or []) == snapshot_ids
+                        and (row.destination_orders or {}) == destination_orders
+                    )
                 ]
                 event_data_by_job_id = _get_dispatch_job_event_data_map(
                     matching_destination_rows,
@@ -324,50 +404,141 @@ def _enqueue_dispatch_group(
                     )
                 ]
 
-            has_debounce = any(
-                item['strategy'] == 'debounce' for item in buffer_settings
-            )
-            batch_started = min(
-                (row.created_time for row in pending_batch_jobs if row.created_time),
-                default=now,
-            )
-            batch_deadlines = [
-                batch_started + timedelta(seconds=item['interval'])
-                for item in buffer_settings
-                if item['strategy'] == 'batch'
-            ]
-            debounce_deadlines = [
-                batch_started + timedelta(
-                    seconds=DEBOUNCE_MAX_WAIT_SECONDS,
+                batch_window_expired = any(
+                    get_next_buffer_deadline(
+                        active_first_stage_settings,
+                        normalize_buffer_stage_state(
+                            (row.buffer_state or {}).get(str(first_order)),
+                            row.created_time or now,
+                        ),
+                        now,
+                    ) <= now
+                    for row in pending_batch_jobs
                 )
-                for item in buffer_settings
-                if item['strategy'] == 'debounce'
-            ]
-            flush_deadlines = batch_deadlines + debounce_deadlines
-            batch_window_expired = bool(
-                pending_batch_jobs
-                and (
-                    any(row.available_time <= now for row in pending_batch_jobs)
-                    or (
-                        flush_deadlines
-                        and max(flush_deadlines) <= now
+                if batch_window_expired:
+                    for pending_job in pending_batch_jobs:
+                        pending_job.available_time = now
+                    pending_batch_jobs = []
+
+                prior_states = [
+                    normalize_buffer_stage_state(
+                        (row.buffer_state or {}).get(str(first_order)),
+                        row.created_time or now,
+                    )
+                    for row in pending_batch_jobs
+                    if (row.buffer_state or {}).get(str(first_order))
+                ]
+                batch_started = min(
+                    [
+                        datetime.fromisoformat(state['batch_started'])
+                        for state in prior_states
+                    ]
+                    + [
+                        row.created_time for row in pending_batch_jobs
+                        if row.created_time
+                    ]
+                    + [now]
+                )
+                debounce_updated = (
+                    now
+                    if has_debounce
+                    else max(
+                        [
+                            datetime.fromisoformat(state['debounce_updated'])
+                            for state in prior_states
+                        ] + [batch_started]
                     )
                 )
-            )
-            if batch_window_expired:
-                for pending_job in pending_batch_jobs:
-                    pending_job.available_time = now
-                pending_batch_jobs = []
-                batch_started = now
+                stage_state = create_buffer_stage_state(
+                    batch_started, debounce_updated,
+                )
+                available_time = (
+                    now
+                    if len(active_first_stage_settings) < len(first_stage_steps)
+                    else get_next_buffer_deadline(
+                        active_first_stage_settings, stage_state, now,
+                    )
+                )
+                buffer_state[str(first_order)] = stage_state
 
-            available_time = get_buffer_available_time(
-                buffer_settings, batch_started, now,
-            ) if buffer_settings and folder_key else now
-
-            if pending_batch_jobs and has_debounce:
                 for pending_job in pending_batch_jobs:
+                    existing_state = dict(pending_job.buffer_state or {})
+                    existing_state[str(first_order)] = stage_state
+                    pending_job.buffer_state = existing_state
                     pending_job.available_time = available_time
-                    pending_job.updated_time = now
+                    if has_debounce:
+                        pending_job.updated_time = now
+
+            if folder_key and not force:
+                waiting_rows = db.session.query(ModelFPDispatchJob).filter(
+                    ModelFPDispatchJob.group_id == int(group_id),
+                    ModelFPDispatchJob.status == 'PENDING',
+                    ModelFPDispatchJob.current_destination_id.isnot(None),
+                    ModelFPDispatchJob.start_destination_id.is_(None),
+                    ModelFPDispatchJob.execution_stage == 'BUFFER_WAIT',
+                    ModelFPDispatchJob.force.is_(False),
+                ).order_by(ModelFPDispatchJob.created_time).all()
+                matching_waiting_rows = [
+                    row for row in waiting_rows
+                    if (
+                        list(row.destination_ids or []) == snapshot_ids
+                        and (row.destination_orders or {}) == destination_orders
+                    )
+                ]
+                waiting_event_data = _get_dispatch_job_event_data_map(
+                    matching_waiting_rows,
+                )
+                steps_by_id = {
+                    int(step['id']): step for step in failure_steps
+                }
+                for waiting_job in matching_waiting_rows:
+                    event_data = waiting_event_data.get(int(waiting_job.id))
+                    if (
+                        event_data is None
+                        or get_folder_buffer_key(event_data[0]) != folder_key
+                    ):
+                        continue
+                    waiting_destination_id = int(
+                        waiting_job.current_destination_id
+                    )
+                    waiting_order = (waiting_job.destination_orders or {}).get(
+                        str(waiting_destination_id),
+                    )
+                    if waiting_order is None:
+                        continue
+                    sibling_steps = [
+                        step for step in failure_steps
+                        if destination_orders.get(str(step['id'])) == int(waiting_order)
+                    ]
+                    sibling_settings = [
+                        get_buffer_settings(step) for step in sibling_steps
+                    ]
+                    if not any(
+                        item['strategy'] == 'debounce' and item['interval'] > 0
+                        for item in sibling_settings
+                    ):
+                        continue
+
+                    state_key = str(int(waiting_order))
+                    stage_state = normalize_buffer_stage_state(
+                        (waiting_job.buffer_state or {}).get(state_key),
+                        waiting_job.updated_time or waiting_job.created_time or now,
+                    )
+                    stage_state['debounce_updated'] = now.isoformat()
+                    updated_state = dict(waiting_job.buffer_state or {})
+                    updated_state[state_key] = stage_state
+                    waiting_job.buffer_state = updated_state
+                    waiting_step = steps_by_id.get(waiting_destination_id)
+                    if waiting_step is not None:
+                        waiting_settings = get_buffer_settings(waiting_step)
+                        if (
+                            waiting_settings['strategy'] == 'debounce'
+                            and waiting_settings['interval'] > 0
+                        ):
+                            waiting_job.available_time = get_buffer_deadline(
+                                waiting_settings, stage_state, now,
+                            )
+                    waiting_job.updated_time = now
 
             job = ModelFPDispatchJob()
             job.dedupe_key = dedupe_key
@@ -380,6 +551,8 @@ def _enqueue_dispatch_group(
                 raw_snapshot if isinstance(raw_snapshot, dict) else {}
             ) if fp_item_id is None else {}
             job.destination_ids = snapshot_ids
+            job.destination_orders = destination_orders
+            job.buffer_state = buffer_state
             job.start_destination_id = start_destination_id
             job.force = bool(force)
             job.available_time = available_time
@@ -437,92 +610,6 @@ def _enqueue_dispatch_group(
             'Dispatch 재접수 실패 (기존 실패 이력 유지): %s', error_message,
         )
     return False
-
-
-def _get_dispatch_buffer_wait_seconds(
-    jobs: list[dict[str, Any]],
-    destination_id: int,
-    buffer_settings: dict[str, Any],
-) -> float:
-    """같은 폴더의 단계별 대기 작업을 찾아 batch/debounce 종료 시각을 계산한다."""
-    if not jobs:
-        return 0.0
-
-    now = datetime.now()
-    first_job = jobs[0]
-    folder_key = get_folder_buffer_key(first_job.get('item_data') or {})
-    if not folder_key:
-        return 0.0
-
-    with F.app.app_context():
-        pending_rows = db.session.query(ModelFPDispatchJob).filter(
-            ModelFPDispatchJob.group_id == first_job['group_id'],
-            ModelFPDispatchJob.status == 'PENDING',
-            ModelFPDispatchJob.current_destination_id == destination_id,
-            ModelFPDispatchJob.start_destination_id
-            == first_job.get('start_destination_id'),
-            ModelFPDispatchJob.force == bool(first_job.get('force')),
-            ModelFPDispatchJob.execution_stage == 'BUFFER_WAIT',
-        ).order_by(ModelFPDispatchJob.created_time).all()
-        matching_destination_rows = [
-            row for row in pending_rows
-            if (
-                list(row.destination_ids or [])
-                == list(first_job.get('destination_ids') or [])
-            )
-        ]
-        event_data_by_job_id = _get_dispatch_job_event_data_map(
-            matching_destination_rows,
-        )
-        pending_rows = [
-            row for row in matching_destination_rows
-            if (
-                (
-                    event_data := event_data_by_job_id.get(int(row.id))
-                ) is not None
-                and get_folder_buffer_key(event_data[0]) == folder_key
-            )
-        ]
-
-        buffer_started = min(
-            (
-                row.updated_time or row.created_time
-                for row in pending_rows
-                if row.updated_time or row.created_time
-            ),
-            default=now,
-        )
-        interval = float(buffer_settings.get('interval') or 0)
-        debounce_expired = (
-            buffer_settings.get('strategy') == 'debounce'
-            and buffer_started + timedelta(
-                seconds=DEBOUNCE_MAX_WAIT_SECONDS,
-            ) <= now
-        )
-        if debounce_expired or any(
-            row.available_time and row.available_time <= now
-            for row in pending_rows
-        ):
-            for row in pending_rows:
-                row.available_time = now
-            pending_rows = []
-            buffer_started = now
-
-        if buffer_settings.get('strategy') == 'batch':
-            deadline = buffer_started + timedelta(seconds=interval)
-        else:
-            deadline = min(
-                now + timedelta(seconds=interval),
-                buffer_started + timedelta(
-                    seconds=DEBOUNCE_MAX_WAIT_SECONDS,
-                ),
-            )
-            for row in pending_rows:
-                row.available_time = deadline
-
-        db.session.commit()
-
-    return max(0.2, (deadline - now).total_seconds())
 
 
 def _claim_dispatch_job_row(
@@ -609,6 +696,9 @@ def _claim_dispatch_job_row(
         'item_data': item_data,
         'raw_data': raw_data,
         'destination_ids': job.destination_ids or [],
+        'destination_orders': job.destination_orders or {},
+        'buffer_state': job.buffer_state or {},
+        'created_time': job.created_time,
         'start_destination_id': job.start_destination_id,
         'current_destination_id': job.current_destination_id,
         'execution_stage': execution_stage,
@@ -622,7 +712,7 @@ def _claim_dispatch_job(
     worker_id: str,
     queue_policy: DispatchQueuePolicy | None = None,
 ) -> dict[str, Any] | None:
-    """공용 DB 큐에서 지정된 실행 단계의 작업 하나를 원자적으로 선점한다."""
+    """공용 DB 큐에서 내부 실행 상태에 맞는 작업 하나를 원자적으로 선점한다."""
     now = datetime.now()
     stage = ModelFPDispatchJob.execution_stage
     if queue_policy is not None:
@@ -724,12 +814,16 @@ def _claim_dispatch_job(
                 if queue_policy is not None:
                     buffered = collect_batch
             elif job.execution_stage is None and job.start_destination_id is None:
-                first_step = destination_by_id.get(
-                    int((job.destination_ids or [0])[0])
+                order_snapshot = job.destination_orders or {}
+                first_order = min(
+                    (int(value) for value in order_snapshot.values()),
+                    default=None,
                 )
-                collect_batch = bool(
-                    first_step
-                    and get_buffer_settings(first_step)['interval'] > 0
+                collect_batch = any(
+                    order_snapshot.get(str(item['id'])) is not None
+                    and int(order_snapshot[str(item['id'])]) == first_order
+                    and get_buffer_settings(item)['interval'] > 0
+                    for item in destination_dicts
                 )
             else:
                 collect_batch = buffered
@@ -776,6 +870,8 @@ def _claim_dispatch_job(
                     candidate.id != job.id
                     and list(candidate.destination_ids or [])
                     == list(job.destination_ids or [])
+                    and (candidate.destination_orders or {})
+                    == (job.destination_orders or {})
                 )
             ]
             candidate_event_data_by_job_id = _get_dispatch_job_event_data_map(

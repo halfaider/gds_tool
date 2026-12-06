@@ -10,6 +10,7 @@ from ...domain.metadata import normalize_event_metadata
 from ...domain.paths import get_path_module, resolve_is_folder
 from ...config.destination import get_destination_connection
 from ...config.template import validate_dispatch_path
+from .config import PlexConfig
 from ..request import prepare_step_request
 from ...transport.http import (
     get_header_value,
@@ -162,9 +163,10 @@ class PlexDispatcher(BaseDispatcher):
         section, relative_path = selected
         return section, relative_path
 
-    def _build_scan_request(
+    def _build_refresh_request(
         self, base_url: str, section: dict[str, Any], scan_path: str,
-    ) -> tuple[str, dict[str, str]]:
+    ) -> tuple[str, dict[str, Any]]:
+        """Plex 라이브러리 스캔 요청을 구성한다."""
         request_url = join_url(
             base_url, f"/library/sections/{section['section_id']}/refresh",
         )
@@ -184,6 +186,7 @@ class PlexDispatcher(BaseDispatcher):
             if context.get('path_error'):
                 raise ValueError(context['path_error'])
             local_path = str(context.get('local_path') or '')
+            PlexConfig().normalize_operation(destination.get('operation'))
             is_batch = item.get('_dispatch_is_batch') is True
             is_folder = None
             if not is_batch:
@@ -224,7 +227,7 @@ class PlexDispatcher(BaseDispatcher):
                 params=lookup_request['params'],
             )
             method = 'POST'
-            request_url, params = self._build_scan_request(
+            request_url, params = self._build_refresh_request(
                 base_url, section, scan_path,
             )
             scan_request = prepare_step_request(
@@ -278,7 +281,7 @@ class PlexDispatcher(BaseDispatcher):
         self, destination: dict[str, Any], events: list[dict[str, Any]],
         default_timeout: int = 60,
     ) -> list[dict[str, Any]]:
-        """여러 이벤트는 공통 부모 폴더를 스캔하고 단건은 개별 실행한다."""
+        """여러 이벤트는 공통 부모 폴더를 대상으로 선택한 동작을 실행한다."""
         if len(events) == 1:
             event = events[0]
             return [self.execute(
@@ -311,15 +314,19 @@ class PlexDispatcher(BaseDispatcher):
                 local_path, metadata_is_folder, KNOWN_FILE_EXTENSIONS,
             )
         scan_path = _get_scan_path(local_path, is_batch, is_folder)
+        PlexConfig().normalize_operation(destination.get('operation'))
         base_url, timeout, headers = self._connection(destination)
         lookup_request = prepare_step_request(
             destination, 'section_lookup', item, raw,
             headers=headers, timeout=timeout,
             verify_ssl=bool(destination.get('verify_ssl', True)),
         )
+        scan_url, scan_params = self._build_refresh_request(
+            base_url, {'section_id': '{section_id}'}, scan_path,
+        )
         scan_request = prepare_step_request(
             destination, 'refresh', item, raw,
-            headers=headers, params={'path': scan_path},
+            headers=headers, params=scan_params,
             timeout=timeout,
             verify_ssl=bool(destination.get('verify_ssl', True)),
             protected_params=('path',),
@@ -350,9 +357,7 @@ class PlexDispatcher(BaseDispatcher):
             'section_lookup': lookup_preview,
             'scan': {
                 'method': 'POST',
-                'url': join_url(
-                    base_url, '/library/sections/{section_id}/refresh',
-                ),
+                'url': scan_url,
                 'headers': scan_headers,
                 'params': scan_request['params'],
             },

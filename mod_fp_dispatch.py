@@ -1,5 +1,7 @@
 from typing import Any
 
+from flask import render_template
+
 from .setup import P, PluginPageBase, jsonify
 from plugin.route import default_route_socketio_page
 from .model import ModelFPItem
@@ -29,8 +31,22 @@ class PageFPDispatch(PluginPageBase):
             'fp_dispatch_inject_state': '{"form":{"channel":"bot_gds_user","mode":"USER","scan_mode":"ADD","gds_path":"/ROOT/GDRIVE/VIDEO/국내TV/드라마/테스트 (2026)/test.mkv","user":"test_admin","is_folder":false},"raw_json":"","save_item":true}',
         }
 
+    def process_menu(self, req: Any) -> Any:
+        """DB 마이그레이션 실패 시 Dispatch 화면 대신 차단 사유를 표시한다."""
+        if not self.parent._migration_ready:
+            return render_template(
+                'gds_tool_fp_dispatch_unavailable.html',
+                reason=self.parent._migration_error,
+            ), 503
+        return super().process_menu(req)
+
     def plugin_load(self) -> None:
-        """이전 DB 삭제로 남은 고아 이력을 정리한 뒤 작업자를 시작한다."""
+        """DB 준비 상태를 확인한 후 이력 정리와 작업자를 시작한다."""
+        if not self.parent._migration_ready:
+            raise RuntimeError(
+                f'Dispatch DB가 준비되지 않아 작업자를 시작할 수 없습니다: '
+                f'{self.parent._migration_error}'
+            )
         deleted_jobs, deleted_logs = ModelFPItem.cleanup_orphaned_dispatch_history()
         if deleted_jobs or deleted_logs:
             P.logger.info(
@@ -47,7 +63,17 @@ class PageFPDispatch(PluginPageBase):
         self, command: str, arg1: Any, arg2: Any, arg3: Any, req: Any,
     ) -> Any:
         """Dispatch 관리 명령을 처리한다."""
-        if command and (command.startswith('dispatch_') or command.startswith('group_')):
+        if not self.parent._migration_ready:
+            return jsonify({
+                'ret': 'error',
+                'msg': (
+                    'Dispatch DB 초기화 실패로 요청을 차단했습니다: '
+                    f'{self.parent._migration_error}'
+                ),
+            }), 503
+        if command and (
+            command.startswith(('dispatch_', 'group_', 'profile_'))
+        ):
             try:
                 result = FPDispatchHandler.handle_command(
                     command, arg1, arg2, arg3, req

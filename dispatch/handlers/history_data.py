@@ -12,9 +12,8 @@ from ..persistence.models import (
     ModelFPDispatchJob,
     ModelFPDispatchLog,
 )
+from ..policies.rate_limit import is_retryable_response
 from ..domain.status import (
-    ACTIVE_REQUEST_EXECUTION_STAGES,
-    RATE_LIMIT_EXECUTION_STAGE,
     classify_event_status,
     classify_group_status,
     count_action_statuses,
@@ -47,7 +46,8 @@ def _build_dispatch_event_data(
     include_details: bool = True, include_groups: bool = True,
 ) -> dict[str, Any]:
     """GDS 이벤트 하나에 연결된 그룹 작업과 Destination 액션을 묶는다."""
-    jobs_by_id = {job.id: job for job in jobs}
+    ordered_jobs = sorted(jobs, key=lambda job: job.id)
+    jobs_by_id = {job.id: job for job in ordered_jobs}
     logs_by_job = {}
     legacy_logs = []
     for log_item in logs:
@@ -63,9 +63,27 @@ def _build_dispatch_event_data(
     }
     group_results = []
     latest_action_statuses = {}
-    latest_job_statuses = []
-    for job in jobs:
-        latest_job_statuses.append((job.status, job.execution_stage))
+    # 그룹별 최신 작업을 기준으로 종료 상태를 판단하되, 진행 중인 이전 작업은 유지한다.
+    latest_job_by_group = {}
+    active_jobs = []
+    for job in ordered_jobs:
+        if job.status in ('PENDING', 'RUNNING'):
+            active_jobs.append(job)
+        previous_job = latest_job_by_group.get(job.group_id)
+        if previous_job is None or job.id > previous_job.id:
+            latest_job_by_group[job.group_id] = job
+
+    status_jobs_by_id = {
+        job.id: job for job in active_jobs
+    }
+    for job in latest_job_by_group.values():
+        status_jobs_by_id[job.id] = job
+    latest_job_statuses = [
+        (job.status, job.execution_stage)
+        for job in status_jobs_by_id.values()
+    ]
+
+    for job in ordered_jobs:
         group = groups_by_id.get(job.group_id)
         if job.destination_ids:
             all_group_steps = [
@@ -104,7 +122,7 @@ def _build_dispatch_event_data(
                     if step.id in logs_by_destination
                 ]
         else:
-            # 현재 비활성화된 단계라도 이 작업에서 실행한 로그가 있으면 이력에 표시한다.
+            # 현재 비활성화된 동작이라도 이 작업에서 실행한 로그가 있으면 이력에 표시한다.
             group_steps = [
 
 
@@ -126,13 +144,31 @@ def _build_dispatch_event_data(
                 if include_details else []
             )
 
-            if job.current_destination_id == step.id:
-                if job.status == 'RUNNING' and job.execution_stage in ACTIVE_REQUEST_EXECUTION_STAGES:
+            parallel_order = (
+                (job.destination_orders or {}).get(str(job.current_destination_id))
+                if job.execution_stage == 'PARALLEL'
+                and job.current_destination_id is not None else None
+            )
+            parallel_retry_pending = bool(
+                step_logs and is_retryable_response({
+                    'status': step_logs[-1].status,
+                    'status_code': getattr(step_logs[-1], 'status_code', None),
+                })
+            )
+            is_active_parallel_step = (
+                parallel_order is not None
+                and (job.destination_orders or {}).get(str(step.id)) == parallel_order
+                and (not step_logs or parallel_retry_pending)
+            )
+            if is_active_parallel_step and job.status == 'RUNNING':
+                status = 'RUNNING'
+            elif is_active_parallel_step and job.status == 'PENDING':
+                status = 'PENDING'
+            elif job.current_destination_id == step.id:
+                if job.status == 'RUNNING':
                     status = 'RUNNING'
-                elif job.status == 'RUNNING' and job.execution_stage == RATE_LIMIT_EXECUTION_STAGE:
-                    status = 'RATE_LIMIT_CHECK'
                 elif job.status == 'PENDING':
-                    # 내부 실행 단계는 큐 처리에 필요하지만 이력 화면에서는 모두 대기로 표시한다.
+                    # 큐 내부 상태는 실행 이력에서 별도 상태로 노출하지 않는다.
                     status = 'PENDING'
             elif not step_logs and job.status in ('PENDING', 'RUNNING'):
                 status = 'PENDING'
@@ -147,16 +183,17 @@ def _build_dispatch_event_data(
                 if job.status == 'PENDING':
                     retry_state = 'WAITING'
                 elif job.status == 'RUNNING':
-                    if job.execution_stage in ACTIVE_REQUEST_EXECUTION_STAGES:
-                        retry_state = 'RUNNING'
-                    elif job.execution_stage == RATE_LIMIT_EXECUTION_STAGE:
-                        retry_state = 'PREPARING'
+                    retry_state = 'RUNNING'
 
             latest_action_statuses[(job.group_id, step.id)] = status
             actions.append({
                 'destination_id': step.id,
                 'destination_name': step.name,
-                'server_type': step.server_type,
+                'server_type': (
+                    step.profile.server_type
+                    if getattr(step, 'profile', None)
+                    else getattr(step, 'server_type', None)
+                ),
                 'status': status,
                 'retry_state': retry_state,
                 'details': details,
@@ -170,7 +207,7 @@ def _build_dispatch_event_data(
             latest_action_statuses[(job.group_id, log_item.destination_id)] = status
             actions.append({
                 'destination_id': log_item.destination_id,
-                'destination_name': log_item.destination_name or f'Destination #{log_item.destination_id}',
+                'destination_name': log_item.destination_name or f'동작 #{log_item.destination_id}',
                 'server_type': None,
                 'status': status,
                 'details': (
@@ -180,7 +217,6 @@ def _build_dispatch_event_data(
 
         group_status = classify_group_status(
             job.status,
-            job.execution_stage,
             [action['status'] for action in actions],
         )
 
@@ -244,8 +280,13 @@ def _build_dispatch_event_data(
                 latest_action_statuses[legacy_key] = status
             actions.append({
                 'destination_id': destination_id,
-                'destination_name': latest_log.destination_name or f'Destination #{destination_id}',
-                'server_type': destination.server_type if destination else None,
+                'destination_name': latest_log.destination_name or f'동작 #{destination_id}',
+                'server_type': (
+                    destination.profile.server_type
+                    if destination and getattr(destination, 'profile', None)
+                    else getattr(destination, 'server_type', None)
+                    if destination else None
+                ),
                 'status': status,
                 'details': (
                     [_serialize_dispatch_log(row) for row in destination_logs]

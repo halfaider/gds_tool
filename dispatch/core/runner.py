@@ -3,7 +3,7 @@
 from typing import Any
 
 from ...model import ModelFPItem
-from ..persistence.models import ModelFPDestination
+from ..persistence.models import ModelFPDestination, ModelFPServerProfile
 from ...setup import F, P
 from ..transport.http import format_dispatch_error
 from ..destinations.registry import get_dispatcher
@@ -15,6 +15,7 @@ from .queue import DispatchDeferred, _set_dispatch_job_progress
 from ..policies.rate_limit import get_retry_decision
 from ..domain.paths import get_folder_buffer_key
 from ..domain.metadata import normalize_event_item
+from ..config.profile import resolve_destination_config
 
 
 def run_single_dispatch(
@@ -26,14 +27,23 @@ def run_single_dispatch(
     job_id: int | None = None, worker_id: str | None = None,
     worker_dispatch: bool = False,
 ) -> dict[str, Any]:
-    """Destination 실행기를 선택해 한 단계를 실행하고 공통 이력을 저장한다."""
+    """Destination 실행기를 선택해 실행 동작 하나를 수행하고 공통 이력을 저장한다."""
     with F.app.app_context():
         destination = ModelFPDestination.get_by_id(int(destination_id))
         if destination is None:
             raise RuntimeError(
-                f'Destination 단계를 찾을 수 없습니다. destination_id={destination_id}'
+                f'실행 동작을 찾을 수 없습니다. destination_id={destination_id}'
             )
-        destination_dict = destination.as_dict()
+        profile = getattr(destination, 'profile', None)
+        if profile is None:
+            profile = ModelFPServerProfile.get_by_id(int(destination.profile_id))
+        if profile is None:
+            raise RuntimeError(
+                f'Destination 서버 프로필을 찾을 수 없습니다. profile_id={destination.profile_id}'
+            )
+        destination_dict = resolve_destination_config(
+            destination.as_dict(), profile.as_dict(),
+        )
         rate_limit_count = destination.rate_limit_count or 0
         rate_limit_period = destination.rate_limit_period or 1
 
@@ -132,6 +142,7 @@ def run_buffered_dispatch_batch(
     destination_id: int,
     retry_count: int = 0,
     worker_id: str | None = None,
+    update_progress: bool = True,
 ) -> list[dict[str, Any]]:
     """같은 폴더의 이벤트들을 한 Destination 요청으로 처리하고 이벤트별 이력을 저장한다."""
     if not jobs:
@@ -141,9 +152,18 @@ def run_buffered_dispatch_batch(
         destination = ModelFPDestination.get_by_id(int(destination_id))
         if destination is None:
             raise RuntimeError(
-                f'Destination 단계를 찾을 수 없습니다. destination_id={destination_id}'
+                f'실행 동작을 찾을 수 없습니다. destination_id={destination_id}'
             )
-        destination_dict = destination.as_dict()
+        profile = getattr(destination, 'profile', None)
+        if profile is None:
+            profile = ModelFPServerProfile.get_by_id(int(destination.profile_id))
+        if profile is None:
+            raise RuntimeError(
+                f'Destination 서버 프로필을 찾을 수 없습니다. profile_id={destination.profile_id}'
+            )
+        destination_dict = resolve_destination_config(
+            destination.as_dict(), profile.as_dict(),
+        )
 
     folder_key = get_folder_buffer_key(jobs[0].get('item_data') or {})
     if not folder_key or any(
@@ -184,11 +204,12 @@ def run_buffered_dispatch_batch(
             reason=reason,
         )
 
-    # Rate Limit 확인이 끝나고 실제 배치 요청을 시작하기 직전에 모든 작업 상태를 갱신한다.
-    for job in jobs:
-        _set_dispatch_job_progress(
-            job.get('id'), worker_id, destination_id, 'REQUESTING',
-        )
+    # 병렬 실행에서는 그룹 실행기가 실행 계획 순서별 공통 상태를 관리한다.
+    if update_progress:
+        for job in jobs:
+            _set_dispatch_job_progress(
+                job.get('id'), worker_id, destination_id, 'REQUESTING',
+            )
 
     try:
         log_results = dispatcher.execute_batch(

@@ -1,5 +1,5 @@
 rclone:
-  label: Rclone VFS
+  label: Rclone
   dispatcher_type: rclone
   method: POST
   url_template: ""
@@ -45,7 +45,7 @@ webhook:
   rate_limit_period: 1
 
 discord:
-  label: Discord 웹훅
+  label: Discord
   dispatcher_type: discord
   method: POST
   url_template: https://discord.com/api/webhooks/WEBHOOK_ID/WEBHOOK_TOKEN
@@ -80,7 +80,7 @@ discord:
     interval: 5
 
 telegram:
-  label: Telegram 메시지
+  label: Telegram
   dispatcher_type: http
   method: POST
   url_template: https://api.telegram.org/botYOUR_BOT_TOKEN/sendMessage
@@ -114,7 +114,7 @@ telegram:
     interval: 5
 
 kavita:
-  label: Kavita 스캔
+  label: Kavita
   dispatcher_type: kavita
   method: POST
   url_template: ""
@@ -129,7 +129,7 @@ kavita:
   timeout: 60
 
 shyni:
-  label: Shyni 스캔
+  label: Shyni
   dispatcher_type: shyni
   method: POST
   url_template: ""
@@ -144,7 +144,7 @@ shyni:
   timeout: 60
 
 bookoasis:
-  label: BookOasis 스캔
+  label: BookOasis
   dispatcher_type: bookoasis
   method: POST
   url_template: ""
@@ -161,7 +161,7 @@ bookoasis:
     interval: 5
 
 plex:
-  label: Plex 스캔
+  label: Plex
   dispatcher_type: plex
   method: POST
   url_template: ""
@@ -176,7 +176,7 @@ plex:
   timeout: 60
 
 stash:
-  label: Stash 스캔
+  label: Stash
   dispatcher_type: http
   method: POST
   url_template: http://127.0.0.1:9999/graphql

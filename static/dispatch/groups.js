@@ -1,5 +1,5 @@
 // -----------------------------------------------------------------------------
-// 배포 그룹 및 단계 렌더링
+// 배포 그룹 및 실행 계획 렌더링
 // -----------------------------------------------------------------------------
 function get_server_type_label(serverType) {
   var option = preset_options_cache.find(function(item) {
@@ -8,18 +8,60 @@ function get_server_type_label(serverType) {
   return option ? option.label : serverType;
 }
 
+function get_destination_operation_label(serverType, operationValue) {
+  var option = preset_options_cache.find(function(item) {
+    return item.server_type === serverType;
+  });
+  if (!option || !Array.isArray(option.operations) || !option.operations.length) {
+    return '';
+  }
+  var operation = option.operations.find(function(item) {
+    return item.value === operationValue;
+  });
+  return operation ? operation.label : (operationValue || '');
+}
+
 function load_destinations(callback) {
   globalSendCommandPage('dispatch_list', null, null, null, function(ret){
     if (ret.ret === 'success') {
       groups_cache = ret.groups || [];
       destinations_cache = ret.data || [];
+      profiles_cache = ret.profiles || [];
       presets_cache = ret.presets || {};
       preset_options_cache = ret.preset_options || [];
       render_server_type_options();
+      render_server_profile_table();
       render_destination_table();
       if (typeof callback === 'function') callback();
     }
   });
+}
+
+function render_server_profile_table() {
+  var html = '';
+  if (!profiles_cache.length) {
+    html = '<tr><td colspan="5" class="text-center text-muted py-3">등록된 서버 프로필이 없습니다. [+ 프로필 추가]를 눌러 생성하세요.</td></tr>';
+  } else {
+    profiles_cache.forEach(function(profile) {
+      var usageCount = destinations_cache.filter(function(destination) {
+        return Number(destination.profile_id) === Number(profile.id);
+      }).length;
+      var typeLabel = get_server_type_label(profile.server_type);
+      html += '<tr>';
+      html += '<td class="text-right">' + profile.id + '</td>';
+      html += '<td>' + escapeHtml(typeLabel) + '</td>';
+      html += '<td><strong>' + escapeHtml(profile.name) + '</strong>' +
+        (profile.description ? '<div class="small text-muted">' + escapeHtml(profile.description) + '</div>' : '') +
+        '</td>';
+      html += '<td>' + usageCount + '개 동작</td>';
+      html += '<td class="text-right text-nowrap">';
+      html += '<button class="btn btn-xs btn-outline-info mr-1 profile-edit-btn" data-id="' + profile.id + '">수정</button>';
+      html += '<button class="btn btn-xs btn-outline-danger profile-del-btn" data-id="' + profile.id + '" ' +
+        (usageCount ? 'disabled title="사용 중인 동작이 있어 삭제할 수 없습니다."' : '') + '>삭제</button>';
+      html += '</td></tr>';
+    });
+  }
+  $('#server_profile_list_tbody').html(html);
 }
 
 function render_destination_table() {
@@ -28,15 +70,33 @@ function render_destination_table() {
     html = '<tr><td colspan="6" class="text-center text-muted py-4">등록된 그룹이 없습니다. [+ 그룹 추가]를 눌러 생성하세요.</td></tr>';
   } else {
     groups_cache.forEach(function(groupItem){
-      var steps = groupItem.destinations || [];
-      var stepHtml = steps.length
-        ? '<div class="destination-step-flow">' + steps.map(function(step, index) {
-            return '<span class="destination-step-badge" title="' + escapeHtml(step.name) + '">' +
-              '<span class="destination-step-number">' + (index + 1) + '</span>' +
-              escapeHtml(step.name) +
-              '</span>';
-          }).join('<span class="destination-step-connector"></span>') + '</div>'
-        : '<span class="text-muted">등록된 단계 없음</span>';
+      var destinations = groupItem.destinations || [];
+      var planGroups = [];
+      destinations.forEach(function(destination) {
+        var order = Number(destination.sort_order || 0);
+        var currentGroup = planGroups[planGroups.length - 1];
+        if (!currentGroup || currentGroup.order !== order) {
+          currentGroup = {order: order, destinations: []};
+          planGroups.push(currentGroup);
+        }
+        currentGroup.destinations.push(destination);
+      });
+      var executionPlanHtml = planGroups.length
+        ? '<div class="execution-plan-flow">' + planGroups.map(function(planGroup, index) {
+            var connector = index
+              ? '<span class="execution-plan-connector"></span>'
+              : '';
+            var destinationNames = planGroup.destinations.map(function(destination) {
+              return escapeHtml(destination.name);
+            });
+            var segments = destinationNames.map(function(name) {
+              return '<span class="execution-plan-item">' + name + '</span>';
+            }).join('');
+            return connector +
+              '<span class="execution-plan-order" title="' + destinationNames.join(', ') + '">' +
+              segments + '</span>';
+          }).join('') + '</div>'
+        : '<span class="text-muted">등록된 실행 동작 없음</span>';
       var conditions = groupItem.conditions || {};
       var conditionGroups = conditions.groups || [];
       var count = conditionGroups.reduce(function(total, item){
@@ -50,7 +110,7 @@ function render_destination_table() {
       html += '<td class="text-right">' + groupItem.id + '</td>';
       html += '<td><input type="checkbox" class="destination-toggle group-toggle-chk" data-toggle="toggle" data-size="xs" id="group_toggle_' + groupItem.id + '" data-id="' + groupItem.id + '" ' + (groupItem.enabled ? 'checked' : '') + '></td>';
       html += '<td><strong>' + escapeHtml(groupItem.name) + '</strong><div class="small text-muted">' + escapeHtml(groupItem.description || '') + '</div></td>';
-      html += '<td>' + stepHtml + '</td>';
+      html += '<td>' + executionPlanHtml + '</td>';
       html += '<td>' + conditionText + '</td>';
       html += '<td class="text-right text-nowrap">';
       html += '<button class="btn btn-xs btn-outline-info mr-1 group-edit-btn" data-id="' + groupItem.id + '">수정</button>';
@@ -128,38 +188,55 @@ function collect_conditions(containerSelector, logicSelector) {
   return {logic: $(logicSelector).val() || 'OR', groups: conditionGroups};
 }
 
-function render_group_steps(groupItem) {
-  var steps = groupItem && groupItem.destinations ? groupItem.destinations.slice() : [];
-  if (draft_destinations.length) steps = steps.concat(draft_destinations);
+function render_execution_plan(groupItem) {
+  var destinations = groupItem && groupItem.destinations
+    ? groupItem.destinations.slice()
+    : [];
+  if (draft_destinations.length) destinations = destinations.concat(draft_destinations);
+  destinations.sort(function(left, right) {
+    var orderDiff = Number(left.sort_order || 0) - Number(right.sort_order || 0);
+    if (orderDiff) return orderDiff;
+    return Number(left.id || 0) - Number(right.id || 0);
+  });
+
   var html = '';
-  if (!steps.length) {
-    html = '<div class="text-muted small py-3">실행 단계가 없습니다.</div>';
+  if (!destinations.length) {
+    html = '<div class="text-muted small py-3">등록된 실행 동작이 없습니다.</div>';
   } else {
-    html = '<div class="table-responsive"><table class="table table-sm mb-0"><thead><tr><th style="width:55px;">순서</th><th style="width:110px;">유형</th><th>이름</th><th class="text-right">작업</th></tr></thead><tbody>';
-    steps.forEach(function(step, index){
-      var label = escapeHtml(get_server_type_label(step.server_type));
-      html += '<tr><td class="text-right">' + (index + 1) + '</td><td>' + label + '</td><td>' +
-        escapeHtml(step.name) + (step.enabled ? '' : ' <span class="text-muted">(비활성)</span>') + '</td><td class="text-right text-nowrap">';
-      var stepId = step._draft_id || step.id;
-      var draftIndex = step._draft_id
-        ? draft_destinations.findIndex(function(item){ return item._draft_id === step._draft_id; })
-        : -1;
-      var isDraft = draftIndex >= 0;
-      var savedSteps = groupItem && groupItem.destinations ? groupItem.destinations : [];
-      var disableUp = isDraft ? draftIndex === 0 : index === 0;
-      html += '<button type="button" class="btn btn-xs ' + (disableUp ? 'btn-outline-secondary' : 'btn-outline-primary') + ' mr-1 step-up-btn" data-id="' + stepId + '" ' + (disableUp ? 'disabled' : '') + '>↑</button>';
-      var disableDown = isDraft
-        ? draftIndex === draft_destinations.length - 1
-        : index === savedSteps.length - 1;
-      html += '<button type="button" class="btn btn-xs ' + (disableDown ? 'btn-outline-secondary' : 'btn-outline-primary') + ' mr-1 step-down-btn" data-id="' + stepId + '" ' + (disableDown ? 'disabled' : '') + '>↓</button>';
-      html += '<button type="button" class="btn btn-xs btn-outline-info mr-1 step-edit-btn" data-id="' + stepId + '">수정</button>';
-      html += '<button type="button" class="btn btn-xs btn-outline-success mr-1 destination-test-btn" data-id="' + stepId + '" ' + (step._draft_id ? 'disabled title="그룹 저장 후 테스트할 수 있습니다."' : '') + '>테스트</button>';
-      html += '<button type="button" class="btn btn-xs btn-outline-danger step-del-btn" data-id="' + stepId + '">삭제</button>';
+    html = '<div class="table-responsive"><table class="table table-sm mb-0"><thead><tr>' +
+      '<th style="width:90px;">순서</th><th style="width:130px;">유형</th>' +
+      '<th style="width:150px;">동작</th><th>이름</th>' +
+      '<th class="text-right" style="width:180px;">작업</th></tr></thead><tbody>';
+    destinations.forEach(function(destination) {
+      var destinationId = destination._draft_id || destination.id;
+      var order = Number(destination.sort_order == null ? 0 : destination.sort_order);
+      var typeLabel = escapeHtml(get_server_type_label(destination.server_type));
+      var profileLabel = destination.profile_name
+        ? '<div class="small text-muted">' + escapeHtml(destination.profile_name) + '</div>'
+        : '';
+      var operationLabel = get_destination_operation_label(
+        destination.server_type, destination.operation,
+      );
+      html += '<tr><td><input type="number" min="0" max="1000000" step="1" ' +
+        'class="form-control form-control-sm destination-order-input" ' +
+        'style="width:72px;display:inline-block;" data-id="' + destinationId + '" value="' + order + '"></td>';
+      html += '<td>' + typeLabel + profileLabel + '</td>';
+      html += '<td>' + escapeHtml(operationLabel || '-') + '</td>';
+      html += '<td>' + escapeHtml(destination.name) +
+        (destination.enabled ? '' : ' <span class="text-muted">(비활성)</span>') + '</td>';
+      html += '<td class="text-right text-nowrap">';
+      html += '<button type="button" class="btn btn-xs btn-outline-info mr-1 destination-edit-btn" ' +
+        'data-id="' + destinationId + '">수정</button>';
+      html += '<button type="button" class="btn btn-xs btn-outline-success mr-1 destination-test-btn" ' +
+        'data-id="' + destinationId + '" ' +
+        (destination._draft_id ? 'disabled title="그룹 저장 후 테스트할 수 있습니다."' : '') + '>테스트</button>';
+      html += '<button type="button" class="btn btn-xs btn-outline-danger destination-delete-btn" ' +
+        'data-id="' + destinationId + '">삭제</button>';
       html += '</td></tr>';
     });
     html += '</tbody></table></div>';
   }
-  $('#group_steps_container').html(html);
+  $('#execution_plan_container').html(html);
 }
 
 function open_group_modal(groupItem, preserveDrafts) {
@@ -179,7 +256,7 @@ function open_group_modal(groupItem, preserveDrafts) {
   (conditions.groups || []).forEach(function(item){
     add_condition_group(item, '#gr_conditions_container');
   });
-  render_group_steps(groupItem);
+  render_execution_plan(groupItem);
   $('#add_group_destination_btn').prop('disabled', false);
 
   $('#groupModal').modal('show');
@@ -200,7 +277,7 @@ $('body').on('click', '.cond-del-btn', function(){ $(this).closest('.cond-row').
 
 $('#save_group_btn').on('click', function(){
   if ($('#destinationEditor').is(':visible')) {
-    notify('열려 있는 배포 단계 설정을 먼저 저장하거나 닫으세요.', 'warning');
+    notify('열려 있는 실행 동작 설정을 먼저 저장하거나 닫으세요.', 'warning');
     return;
   }
   var payload = {
@@ -209,10 +286,18 @@ $('#save_group_btn').on('click', function(){
     description: $('#gr_description').val(),
     enabled: $('#gr_enabled').is(':checked'),
     conditions: collect_conditions('#gr_conditions_container', '#gr_group_logic'),
-    destination_ids: $('#group_steps_container .step-edit-btn').map(function(){
+    destination_ids: $('#execution_plan_container .destination-edit-btn').map(function(){
       var id = String($(this).data('id'));
       return /^\d+$/.test(id) ? Number(id) : null;
-    }).get().filter(function(id){ return id !== null; })
+    }).get().filter(function(id){ return id !== null; }),
+    destination_orders: $('#execution_plan_container .destination-order-input').map(function(){
+      var id = String($(this).data('id'));
+      var rawOrder = String($(this).val() || '').trim();
+      var order = rawOrder === '' ? NaN : Number(rawOrder);
+      return /^\d+$/.test(id) && Number.isInteger(order)
+        ? {id: Number(id), order: order}
+        : null;
+    }).get().filter(function(item){ return item !== null; })
   };
   globalSendCommandPage('group_save', JSON.stringify(payload), null, null, function(ret){
     if (ret.ret === 'success') {
@@ -227,7 +312,7 @@ $('#save_group_btn').on('click', function(){
             var groupItem = groups_cache.find(function(item){
               return String(item.id) === String(current_group_id);
             });
-            render_group_steps(groupItem || {destinations: []});
+            render_execution_plan(groupItem || {destinations: []});
           }
         });
       });
@@ -254,7 +339,7 @@ $('body').on('click', '.group-del-btn', function(){
   var groupItem = groups_cache.find(function(item){ return String(item.id) === String(groupId); });
   open_action_confirm(
     '배포 그룹 삭제 확인',
-    '이 그룹과 내부에 등록된 모든 실행 단계를 삭제하시겠습니까?',
+    '이 그룹과 내부에 등록된 모든 실행 동작을 삭제하시겠습니까?',
     groupItem ? groupItem.name : '그룹 ID: ' + groupId,
     '삭제한 그룹과 배포 설정은 복구할 수 없습니다.',
     function(){

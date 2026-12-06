@@ -5,7 +5,7 @@ from ...setup import F, ModelBase, P, db
 
 
 class ModelFPDispatchGroup(ModelBase):
-    """Dispatch 실행 조건과 Destination 단계 묶음을 저장하는 모델."""
+    """Dispatch 실행 조건과 실행 동작을 보유하는 배포 그룹 모델."""
 
     P = P
     __tablename__ = 'fp_dispatch_group'
@@ -45,8 +45,66 @@ class ModelFPDispatchGroup(ModelBase):
             ).order_by(cls.id).all()
 
 
+class ModelFPServerProfile(ModelBase):
+    """여러 실행 동작에서 공유하는 서버 연결 프로필 모델."""
+
+    P = P
+    __tablename__ = 'fp_dispatch_server_profile'
+    __table_args__ = {'mysql_collate': 'utf8_general_ci'}
+    __bind_key__ = P.package_name
+
+    id = db.Column(db.Integer, primary_key=True)
+    created_time = db.Column(db.DateTime)
+    updated_time = db.Column(db.DateTime)
+
+    name = db.Column(db.String(120), nullable=False)
+    description = db.Column(db.String(500), default='')
+    server_type = db.Column(db.String(64), nullable=False, index=True)
+
+    # 연결 URL, 인증 옵션, 서비스별 요청 설정은 프로필에만 저장한다.
+    server_config = db.Column(db.JSON, default=dict)
+    path_rules = db.Column(db.JSON, default=list, nullable=False)
+    method = db.Column(db.String(16), default='POST')
+    url_template = db.Column(db.String(2048), default='')
+    headers_template = db.Column(db.Text, default='')
+    params_template = db.Column(db.Text, default='')
+    body_type = db.Column(db.String(16), default='none')
+    body_template = db.Column(db.Text, default='')
+    verify_ssl = db.Column(db.Boolean, default=True)
+
+    def __init__(self) -> None:
+        """새 서버 프로필의 기본값을 초기화한다."""
+        now = datetime.now()
+        self.created_time = now
+        self.updated_time = now
+        self.name = ''
+        self.description = ''
+        self.server_type = 'webhook'
+        self.server_config = {}
+        self.path_rules = []
+        self.method = 'POST'
+        self.url_template = ''
+        self.headers_template = ''
+        self.params_template = ''
+        self.body_type = 'none'
+        self.body_template = ''
+        self.verify_ssl = True
+
+    @classmethod
+    def get_by_id(cls, profile_id: int) -> "ModelFPServerProfile | None":
+        """ID로 서버 프로필을 조회한다."""
+        with F.app.app_context():
+            return db.session.query(cls).filter(cls.id == int(profile_id)).first()
+
+    @classmethod
+    def get_all(cls) -> list["ModelFPServerProfile"]:
+        """등록된 서버 프로필을 ID 오름차순으로 조회한다."""
+        with F.app.app_context():
+            return db.session.query(cls).order_by(cls.id).all()
+
+
 class ModelFPDestination(ModelBase):
-    """그룹에 속한 개별 Destination 설정을 저장하는 모델."""
+    """그룹의 실행 동작 정책과 서버 프로필 참조를 저장하는 모델."""
 
     P = P
     __tablename__ = 'fp_dispatch_destination'
@@ -59,48 +117,43 @@ class ModelFPDestination(ModelBase):
 
     enabled = db.Column(db.Boolean, default=True)
     group_id = db.Column(db.Integer, index=True, nullable=False)
+    profile_id = db.Column(
+        db.Integer,
+        db.ForeignKey(
+            'fp_dispatch_server_profile.id',
+            ondelete='RESTRICT',
+        ),
+        nullable=False,
+        index=True,
+    )
     sort_order = db.Column(db.Integer, default=0)
-    name = db.Column(db.String)
-    server_type = db.Column(db.String, default='webhook')  # 프리셋 및 전용 Dispatcher 유형
-    description = db.Column(db.String, default='')
+    operation = db.Column(db.String(64), default='send', nullable=False)
+    name = db.Column(db.String(120), nullable=False)
 
-    path_rules = db.Column(db.JSON, default=list)          # 경로 치환 규칙 항목 형식: [{"from", "to"}]
+    timeout = db.Column(db.Integer, default=0)
+    buffer = db.Column(db.JSON, default=dict, nullable=False)
+    rate_limit_count = db.Column(db.Integer, default=0)
+    rate_limit_period = db.Column(db.Integer, default=1)
 
-    method = db.Column(db.String, default='POST')          # 허용 HTTP 메서드
-    url_template = db.Column(db.String, default='')
-    headers_template = db.Column(db.Text, default='')
-    params_template = db.Column(db.Text, default='')
-    body_type = db.Column(db.String, default='json')       # 요청 본문 형식
-    body_template = db.Column(db.Text, default='')
-
-    timeout = db.Column(db.Integer, default=0)  # 0 = 전역 기본 타임아웃 상속
-    verify_ssl = db.Column(db.Boolean, default=True)
-    rate_limit_count = db.Column(db.Integer, default=0)   # 0 = 무제한
-    rate_limit_period = db.Column(db.Integer, default=1)  # 기준 시간(초)
-    # 실행기별 연결 및 추가 옵션을 server_type에 맞게 저장
-    server_config = db.Column(db.JSON, default=dict)
+    profile = db.relationship(
+        ModelFPServerProfile,
+        lazy='joined',
+    )
 
     def __init__(self) -> None:
-        """Destination 설정의 기본값을 초기화한다."""
+        """Destination의 기본 실행 정책을 초기화한다."""
         now = datetime.now()
         self.created_time = now
         self.updated_time = now
         self.enabled = True
+        self.profile_id = None
         self.sort_order = 0
-        self.server_type = 'webhook'
-        self.description = ''
-        self.path_rules = []
-        self.method = 'POST'
-        self.url_template = ''
-        self.headers_template = ''
-        self.params_template = ''
-        self.body_type = 'json'
-        self.body_template = ''
+        self.operation = 'send'
+        self.name = ''
         self.timeout = 0
-        self.verify_ssl = True
+        self.buffer = {'strategy': 'batch', 'interval': 0}
         self.rate_limit_count = 0
         self.rate_limit_period = 1
-        self.server_config = {}
 
     @classmethod
     def get_all(cls) -> list["ModelFPDestination"]:
@@ -190,6 +243,8 @@ class ModelFPDispatchJob(ModelBase):
     item_data = db.Column(db.JSON, nullable=False)
     raw_data = db.Column(db.JSON, nullable=False)
     destination_ids = db.Column(db.JSON, nullable=False, default=list)
+    destination_orders = db.Column(db.JSON, nullable=False, default=dict)
+    buffer_state = db.Column(db.JSON, nullable=False, default=dict)
     start_destination_id = db.Column(db.Integer)
     current_destination_id = db.Column(db.Integer)
     execution_stage = db.Column(db.String(32))
@@ -209,6 +264,8 @@ class ModelFPDispatchJob(ModelBase):
         self.available_time = now
         self.status = 'PENDING'
         self.destination_ids = []
+        self.destination_orders = {}
+        self.buffer_state = {}
         self.action_attempts = 0
         self.attempt_count = 0
         self.force = False

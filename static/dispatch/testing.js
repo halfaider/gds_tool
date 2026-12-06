@@ -53,14 +53,24 @@ function run_destination_test(destinationId) {
       save_item: saveItem
     }
   };
-  var testInfo = destination
-    ? DispatchDestinations.resolve(destination.server_type).getTestInfo(destination)
+  var profile = destination
+    ? profiles_cache.find(function(item) {
+      return Number(item.id) === Number(destination.profile_id);
+    })
+    : null;
+  var testInfo = profile
+    ? DispatchDestinations.resolve(profile.server_type).getTestInfo(profile)
     : {
       target: '',
-      note: '입력한 URL과 요청 설정을 사용해 실제 배포 요청을 전송합니다.'
+      note: '선택한 서버 프로필의 연결 설정으로 테스트 요청을 전송합니다.'
     };
+  var operationLabel = profile && destination
+    ? get_destination_operation_label(profile.server_type, destination.operation)
+    : '';
   var target = destination
     ? destination.name + ' (ID: ' + destinationId + ')' +
+      (profile ? ' · ' + profile.name : '') +
+      (operationLabel ? ' · ' + operationLabel : '') +
       (testInfo.target ? '\n' + testInfo.target : '')
     : '배포 ID: ' + destinationId;
   var sampleInfo = '테스트 데이터: ' + payload.sample.mode + ' / ' +
@@ -68,7 +78,7 @@ function run_destination_test(destinationId) {
 
   open_action_confirm(
     '배포 테스트 확인',
-    '샘플 데이터를 사용해 이 단계로 테스트 요청을 전송하시겠습니까?',
+    '샘플 데이터를 사용해 이 실행 동작을 테스트하시겠습니까?',
     target + '\n' + sampleInfo,
     testInfo.note,
     function() {

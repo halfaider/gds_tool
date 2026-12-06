@@ -1,5 +1,8 @@
-"""그룹 내 Destination 실행 순서와 재개를 관리한다."""
+"""그룹의 실행 계획 순서와 재개를 관리한다."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from threading import BoundedSemaphore
 from typing import Any
 
 from ..persistence.models import (
@@ -10,22 +13,218 @@ from ..persistence.models import (
 from ...setup import F, P, db
 from .queue import (
     DispatchDeferred,
-    _get_dispatch_buffer_wait_seconds,
+    _prepare_dispatch_buffer_plan_order_state,
     _set_dispatch_job_progress,
 )
 from ..policies.rate_limit import is_retryable_response
-from .buffer import get_buffer_settings
+from .buffer import get_buffer_deadline, get_buffer_settings
 from ..domain.paths import get_folder_buffer_key
 from ..domain.status import RATE_LIMIT_EXECUTION_STAGE
+from ..domain.plan import (
+    build_destination_plan,
+    filter_plan_from_order,
+    get_plan_start_order,
+)
 from ..config.presets import get_destination_presets
+from ..config.profile import resolve_destination_config
 from ..destinations.registry import get_dispatcher
 from .runner import run_buffered_dispatch_batch, run_single_dispatch
+
+
+_PARALLEL_DESTINATION_MAX_WORKERS = 4
+_PARALLEL_DESTINATION_SEMAPHORE = BoundedSemaphore(
+    _PARALLEL_DESTINATION_MAX_WORKERS,
+)
+
+
+class DispatchBatchOutcomeError(RuntimeError):
+    """배치 내 개별 작업 오류와 남은 작업의 대기를 함께 전달한다."""
+
+    def __init__(
+        self,
+        errors: dict[int, Exception],
+        deferred: DispatchDeferred | None = None,
+    ) -> None:
+        self.errors = dict(errors)
+        self.deferred = deferred
+        super().__init__(
+            f'배치 실행 중 {len(self.errors)}개 이벤트 작업에서 오류가 발생했습니다.'
+        )
+
+
+def _run_parallel_destination(
+    destination: dict[str, Any],
+    fp_item_id: int | None,
+    item_override: dict[str, Any],
+    raw_data: dict[str, Any],
+    job_id: int | None,
+    worker_id: str | None,
+    retry_count: int,
+) -> dict[str, Any]:
+    """실행 계획의 병렬 순서에 속한 실행 동작 하나를 수행한다."""
+    with F.app.app_context():
+        dispatcher = get_dispatcher(destination, get_destination_presets())
+    if job_id is not None and dispatcher.worker_queue_stage:
+        raise DispatchDeferred(
+            dispatcher.worker_queue_wait_seconds,
+            int(destination['id']),
+            dispatcher.worker_queue_stage,
+            action_attempts=retry_count,
+            reason=dispatcher.worker_queue_reason,
+        )
+
+    with _PARALLEL_DESTINATION_SEMAPHORE:
+        result = run_single_dispatch(
+            fp_item_id=fp_item_id,
+            destination_id=int(destination['id']),
+            item_override=item_override,
+            raw_override=raw_data,
+            job_id=job_id,
+            worker_id=worker_id,
+            retry_count=retry_count,
+            worker_dispatch=True,
+        )
+    if result is None:
+        raise RuntimeError(
+            f'실행 동작 결과가 없습니다. destination_id={destination["id"]}'
+        )
+    return result
+
+
+def _run_parallel_destination_plan_group(
+    destinations: list[dict[str, Any]],
+    fp_item_id: int | None,
+    item_override: dict[str, Any],
+    raw_data: dict[str, Any],
+    job_id: int | None,
+    worker_id: str | None,
+    retry_counts: dict[int, int],
+) -> list[dict[str, Any]]:
+    """실행 계획의 같은 순서에 속한 동작을 병렬 실행하고 결과를 취합한다."""
+    results_by_id = {}
+    deferred = []
+    errors = []
+    with ThreadPoolExecutor(
+        max_workers=min(len(destinations), _PARALLEL_DESTINATION_MAX_WORKERS),
+        thread_name_prefix='gds-dispatch-parallel',
+    ) as executor:
+        future_destinations = {
+            executor.submit(
+                _run_parallel_destination,
+                destination,
+                fp_item_id,
+                item_override,
+                raw_data,
+                job_id,
+                worker_id,
+                retry_counts.get(int(destination['id']), 0),
+            ): destination
+            for destination in destinations
+        }
+        for future in as_completed(future_destinations):
+            destination = future_destinations[future]
+            try:
+                results_by_id[int(destination['id'])] = future.result()
+            except DispatchDeferred as exc:
+                deferred.append(exc)
+            except Exception as exc:
+                errors.append((int(destination['id']), exc))
+
+    if deferred:
+        # 같은 순서의 다른 동작이 대기 중이면 예외가 발생한 동작도 함께 보류한다.
+        # 재개 시 성공한 동작은 로그로 건너뛰고, 실패한 동작을 다시 확인한다.
+        raise deferred[0]
+    if errors:
+        destination_id, error = errors[0]
+        raise RuntimeError(
+            f'병렬 실행 동작 실패: destination_id={destination_id}: {error}'
+        ) from error
+
+    return [results_by_id[int(destination['id'])] for destination in destinations]
+
+
+def _run_batch_destination_action(
+    destination: dict[str, Any],
+    jobs: list[dict[str, Any]],
+    retry_counts: dict[int, int],
+    worker_id: str,
+    buffer_enabled: bool,
+) -> tuple[dict[int, dict[str, Any]], list[DispatchDeferred], list[tuple[int, Exception]]]:
+    """실행 동작 하나의 배치 또는 개별 이벤트 실행 결과를 수집한다."""
+    results = {}
+    deferred = []
+    errors = []
+    destination_id = int(destination['id'])
+    try:
+        with F.app.app_context():
+            dispatcher = get_dispatcher(destination, get_destination_presets())
+    except Exception as exc:
+        return results, deferred, [
+            (int(job['id']), exc) for job in jobs
+        ]
+    if dispatcher.worker_queue_stage:
+        return results, [DispatchDeferred(
+            dispatcher.worker_queue_wait_seconds,
+            destination_id,
+            dispatcher.worker_queue_stage,
+            action_attempts=max(retry_counts.values(), default=0),
+            reason=dispatcher.worker_queue_reason,
+        )], errors
+
+    if buffer_enabled:
+        try:
+            with _PARALLEL_DESTINATION_SEMAPHORE:
+                batch_results = run_buffered_dispatch_batch(
+                    jobs,
+                    destination_id,
+                    retry_count=max(retry_counts.values(), default=0),
+                    worker_id=worker_id,
+                    update_progress=False,
+                )
+            if any(result is None for result in batch_results):
+                raise RuntimeError(
+                    f'배치 Destination 실행 결과가 없습니다. destination_id={destination_id}'
+                )
+            results = {
+                int(job['id']): result
+                for job, result in zip(jobs, batch_results)
+            }
+        except DispatchDeferred as exc:
+            deferred.append(exc)
+        except Exception as exc:
+            errors.extend((int(job['id']), exc) for job in jobs)
+        return results, deferred, errors
+
+    for job in jobs:
+        try:
+            with _PARALLEL_DESTINATION_SEMAPHORE:
+                result = run_single_dispatch(
+                    fp_item_id=job.get('fp_item_id'),
+                    destination_id=destination_id,
+                    item_override=job.get('item_data'),
+                    raw_override=job.get('raw_data'),
+                    job_id=job['id'],
+                    worker_id=worker_id,
+                    retry_count=retry_counts.get(int(job['id']), 0),
+                    worker_dispatch=True,
+                )
+            if result is None:
+                raise RuntimeError(
+                    f'Destination 실행 결과가 없습니다. destination_id={destination_id}'
+                )
+            results[int(job['id'])] = result
+        except DispatchDeferred as exc:
+            deferred.append(exc)
+        except Exception as exc:
+            errors.append((int(job['id']), exc))
+
+    return results, deferred, errors
 
 
 def _run_dispatch_group_batch(
     jobs: list[dict[str, Any]], worker_id: str,
 ) -> None:
-    """같은 그룹·폴더의 이벤트를 단계 순서대로 처리하며 버퍼 설정을 적용한다."""
+    """같은 폴더 이벤트의 실행 계획을 처리하며 순서별 버퍼 설정을 적용한다."""
     if not jobs:
         return
 
@@ -34,20 +233,31 @@ def _run_dispatch_group_batch(
     with F.app.app_context():
         if first_job.get('destination_ids'):
             snapshot_ids = [int(item) for item in first_job['destination_ids']]
-            step_rows = db.session.query(ModelFPDestination).filter(
+            destination_rows = db.session.query(ModelFPDestination).filter(
                 ModelFPDestination.id.in_(snapshot_ids)
             ).all()
-            step_by_id = {step.id: step for step in step_rows}
-            missing_ids = [item for item in snapshot_ids if item not in step_by_id]
+            destination_by_id = {
+                destination.id: destination for destination in destination_rows
+            }
+            missing_ids = [
+                item for item in snapshot_ids if item not in destination_by_id
+            ]
             if missing_ids:
                 raise RuntimeError(
-                    f'접수 당시 Destination 단계가 삭제되었습니다. destination_ids={missing_ids}'
+                    f'접수 당시 실행 동작이 삭제되었습니다. destination_ids={missing_ids}'
                 )
-            all_steps = [step_by_id[item].as_dict() for item in snapshot_ids]
+            destinations = [
+                resolve_destination_config(
+                    destination_by_id[item].as_dict(),
+                    destination_by_id[item].profile.as_dict(),
+                )
+                for item in snapshot_ids
+            ]
         else:
-            all_steps = [
-                item.as_dict()
+            destinations = [
+                resolve_destination_config(item.as_dict(), item.profile.as_dict())
                 for item in ModelFPDestination.get_by_group(group_id)
+                if item.enabled
             ]
 
         job_ids = [int(job['id']) for job in jobs]
@@ -73,144 +283,242 @@ def _run_dispatch_group_batch(
             key = (row.job_id, row.destination_id)
             transient_attempts[key] = transient_attempts.get(key, 0) + 1
 
+    plan = build_destination_plan(
+        destinations, first_job.get('destination_orders'),
+    )
     start_destination_id = (
         first_job.get('current_destination_id')
         or first_job.get('start_destination_id')
     )
-    if start_destination_id is not None:
-        start_index = next((
-            index for index, step in enumerate(all_steps)
-            if step['id'] == int(start_destination_id)
-        ), None)
-        if start_index is None:
-            raise RuntimeError(
-                f'재개할 Destination 단계를 찾을 수 없습니다. destination_id={start_destination_id}'
-            )
-        steps = all_steps[start_index:]
-    else:
-        steps = all_steps
+    try:
+        start_order = get_plan_start_order(plan, start_destination_id)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    plan = filter_plan_from_order(plan, start_order)
 
     stopped_job_ids = set()
-    for step in steps:
-        destination_id = int(step['id'])
-        active_jobs = []
-        retry_counts = []
-        for job in jobs:
-            if job['id'] in stopped_job_ids:
-                continue
-            previous = completed.get(job['id'], {}).get(destination_id)
-            retry_current_step = (
-                job.get('current_destination_id') == destination_id
-                and previous is not None
-                and is_retryable_response({
-                    'status': previous[0],
-                    'status_code': previous[1],
-                })
-            )
-            if previous is not None and not retry_current_step:
-                if previous[0] != 'SUCCESS':
-                    stopped_job_ids.add(job['id'])
-                continue
-            active_jobs.append(job)
-            retry_counts.append(max(
-                int(job.get('action_attempts') or 0),
-                transient_attempts.get((job['id'], destination_id), 0),
-            ))
-
-        if not active_jobs:
-            continue
-
-        buffer_settings = get_buffer_settings(step)
+    batch_errors: dict[int, Exception] = {}
+    for plan_group in plan:
+        plan_group_failed_job_ids = set()
+        deferred = []
+        target_specs = []
         folder_key = get_folder_buffer_key(
-            active_jobs[0].get('item_data') or {}
+            first_job.get('item_data') or {},
         )
-        buffer_enabled = buffer_settings['interval'] > 0 and bool(folder_key)
-        already_buffered = (
-            all(
-                job.get('current_destination_id') == destination_id
-                for job in active_jobs
-            )
-            or (
-                destination_id == all_steps[0]['id']
-                and first_job.get('current_destination_id') is None
-                and first_job.get('execution_stage') in (None, 'RETRY_WAIT')
-                and first_job.get('start_destination_id') is None
-            )
-        )
-        if (
-            buffer_enabled
-            and not already_buffered
-            and not any(job.get('force') for job in active_jobs)
-        ):
-            wait_seconds = _get_dispatch_buffer_wait_seconds(
-                active_jobs, destination_id, buffer_settings,
-            )
-            raise DispatchDeferred(
-                wait_seconds,
-                destination_id,
-                'BUFFER_WAIT',
-                action_attempts=max(retry_counts or [0]),
-                reason=f'같은 폴더의 Destination 이벤트를 {wait_seconds:.1f}초 동안 모읍니다.',
-            )
-
-        dispatcher = get_dispatcher(
-            step, get_destination_presets(),
-        )
-        if dispatcher.worker_queue_stage:
-            for job in active_jobs:
-                _set_dispatch_job_progress(
-                    job['id'], worker_id, destination_id, RATE_LIMIT_EXECUTION_STAGE
-                )
-            raise DispatchDeferred(
-                dispatcher.worker_queue_wait_seconds,
-                destination_id,
-                dispatcher.worker_queue_stage,
-                action_attempts=max(retry_counts or [0]),
-                reason=dispatcher.worker_queue_reason,
-            )
-
-        if buffer_enabled:
-            for job in active_jobs:
-                _set_dispatch_job_progress(
-                    job['id'], worker_id, destination_id, RATE_LIMIT_EXECUTION_STAGE
-                )
-            results = run_buffered_dispatch_batch(
-                active_jobs,
-                destination_id,
-                retry_count=max(retry_counts or [0]),
-                worker_id=worker_id,
-            )
-        else:
-            results = []
-            for job, retry_count in zip(active_jobs, retry_counts):
-                _set_dispatch_job_progress(
-                    job['id'], worker_id, destination_id, RATE_LIMIT_EXECUTION_STAGE
-                )
-                result = run_single_dispatch(
-                    fp_item_id=job.get('fp_item_id'),
-                    destination_id=destination_id,
-                    item_override=job.get('item_data'),
-                    raw_override=job.get('raw_data'),
-                    job_id=job['id'],
-                    worker_id=worker_id,
-                    retry_count=retry_count,
-                )
-                results.append(result)
-
-        failed_jobs = [
-            job for job, result in zip(active_jobs, results)
-            if result and result.get('status') != 'SUCCESS'
+        plan_group_settings = [
+            get_buffer_settings(destination)
+            for destination in plan_group['destinations']
         ]
-        for job in failed_jobs:
-            stopped_job_ids.add(job['id'])
+        plan_group_buffer_state = None
+        if (
+            folder_key
+            and not any(job.get('force') for job in jobs)
+            and any(item['interval'] > 0 for item in plan_group_settings)
+        ):
+            plan_group_buffer_state = _prepare_dispatch_buffer_plan_order_state(
+                jobs, worker_id, int(plan_group['order']),
+            )
+
+        for destination in plan_group['destinations']:
+            destination_id = int(destination['id'])
+            active_jobs = []
+            retry_counts = {}
+            for job in jobs:
+                job_id = int(job['id'])
+                if job_id in stopped_job_ids:
+                    continue
+                previous = completed.get(job_id, {}).get(destination_id)
+                if previous is not None:
+                    if previous[0] == 'SUCCESS':
+                        continue
+                    if not is_retryable_response({
+                        'status': previous[0],
+                        'status_code': previous[1],
+                    }):
+                        plan_group_failed_job_ids.add(job_id)
+                        continue
+                active_jobs.append(job)
+                retry_counts[job_id] = max(
+                    int(job.get('action_attempts') or 0)
+                    if job.get('current_destination_id') == destination_id else 0,
+                    transient_attempts.get((job_id, destination_id), 0),
+                )
+
+            if not active_jobs:
+                continue
+
+            buffer_settings = get_buffer_settings(destination)
+            buffer_enabled = (
+                buffer_settings['interval'] > 0 and bool(folder_key)
+            )
+            if (
+                buffer_enabled
+                and plan_group_buffer_state is not None
+                and not any(job.get('force') for job in active_jobs)
+            ):
+                now = datetime.now()
+                deadline = get_buffer_deadline(
+                    buffer_settings, plan_group_buffer_state, now,
+                )
+                wait_seconds = (deadline - now).total_seconds()
+                if wait_seconds > 0:
+                    deferred.append(DispatchDeferred(
+                        wait_seconds,
+                        destination_id,
+                        'BUFFER_WAIT',
+                        action_attempts=max(retry_counts.values(), default=0),
+                        reason=(
+                            '같은 폴더의 Destination 이벤트를 '
+                            f'{wait_seconds:.1f}초 동안 모읍니다.'
+                        ),
+                    ))
+                    continue
+
+            try:
+                dispatcher = get_dispatcher(destination, get_destination_presets())
+            except Exception as exc:
+                failed_job_ids = [int(job['id']) for job in active_jobs]
+                for failed_job_id in failed_job_ids:
+                    batch_errors[failed_job_id] = exc
+                    plan_group_failed_job_ids.add(failed_job_id)
+                P.logger.error(
+                    'Buffered destination preparation failed: group_id=%s '
+                    'destination_id=%s job_ids=%s error=%s',
+                    group_id, destination_id, failed_job_ids, exc,
+                )
+                continue
+            if dispatcher.worker_queue_stage:
+                deferred.append(DispatchDeferred(
+                    dispatcher.worker_queue_wait_seconds,
+                    destination_id,
+                    dispatcher.worker_queue_stage,
+                    action_attempts=max(retry_counts.values(), default=0),
+                    reason=dispatcher.worker_queue_reason,
+                ))
+                continue
+
+            target_specs.append({
+                'destination': destination,
+                'jobs': active_jobs,
+                'retry_counts': retry_counts,
+                'buffer_enabled': buffer_enabled,
+            })
+
+        if len(plan_group['destinations']) > 1:
+            plan_group_job_ids = {
+                int(job['id'])
+                for spec in target_specs
+                for job in spec['jobs']
+            }
+            for job in jobs:
+                if int(job['id']) in plan_group_job_ids:
+                    _set_dispatch_job_progress(
+                        job['id'],
+                        worker_id,
+                        int(plan_group['destinations'][0]['id']),
+                        'PARALLEL',
+                    )
+
+            with ThreadPoolExecutor(
+                max_workers=min(
+                    max(1, len(target_specs)),
+                    _PARALLEL_DESTINATION_MAX_WORKERS,
+                ),
+                thread_name_prefix='gds-dispatch-batch-parallel',
+            ) as executor:
+                futures = {
+                    executor.submit(
+                        _run_batch_destination_action,
+                        spec['destination'],
+                        spec['jobs'],
+                        spec['retry_counts'],
+                        worker_id,
+                        spec['buffer_enabled'],
+                    ): spec
+                    for spec in target_specs
+                }
+                for future in as_completed(futures):
+                    spec = futures[future]
+                    try:
+                        results_by_job, step_deferred, step_errors = future.result()
+                    except Exception as exc:
+                        for failed_job in spec['jobs']:
+                            failed_job_id = int(failed_job['id'])
+                            batch_errors[failed_job_id] = exc
+                            plan_group_failed_job_ids.add(failed_job_id)
+                        continue
+                    deferred.extend(step_deferred)
+                    for failed_job_id, error in step_errors:
+                        batch_errors[failed_job_id] = error
+                        plan_group_failed_job_ids.add(failed_job_id)
+                        P.logger.error(
+                            'Buffered dispatch action failed: group_id=%s '
+                            'destination_id=%s job_id=%s error=%s',
+                            group_id, spec['destination']['id'],
+                            failed_job_id, error,
+                        )
+                    for job_id, result in results_by_job.items():
+                        if result and result.get('status') != 'SUCCESS':
+                            plan_group_failed_job_ids.add(job_id)
+                            P.logger.error(
+                                'Parallel destination failed: group_id=%s '
+                                'destination_id=%s job_id=%s',
+                                group_id, spec['destination']['id'], job_id,
+                            )
+        elif target_specs:
+            spec = target_specs[0]
+            for job in spec['jobs']:
+                _set_dispatch_job_progress(
+                    job['id'],
+                    worker_id,
+                    int(spec['destination']['id']),
+                    RATE_LIMIT_EXECUTION_STAGE,
+                )
+            results_by_job, step_deferred, step_errors = (
+                _run_batch_destination_action(
+                    spec['destination'],
+                    spec['jobs'],
+                    spec['retry_counts'],
+                    worker_id,
+                    spec['buffer_enabled'],
+                )
+            )
+            deferred.extend(step_deferred)
+            for failed_job_id, error in step_errors:
+                batch_errors[failed_job_id] = error
+                plan_group_failed_job_ids.add(failed_job_id)
+                P.logger.error(
+                    'Buffered dispatch action failed: group_id=%s '
+                    'destination_id=%s job_id=%s error=%s',
+                    group_id, spec['destination']['id'], failed_job_id, error,
+                )
+            for job_id, result in results_by_job.items():
+                if result and result.get('status') != 'SUCCESS':
+                    plan_group_failed_job_ids.add(job_id)
+
+        if deferred:
+            deferred_item = min(deferred, key=lambda item: item.wait_seconds)
+            if batch_errors:
+                first_error = next(iter(batch_errors.values()))
+                raise DispatchBatchOutcomeError(
+                    batch_errors, deferred_item,
+                ) from first_error
+            raise deferred_item
+
+        stopped_job_ids.update(plan_group_failed_job_ids)
+        for job_id in plan_group_failed_job_ids:
             P.logger.error(
-                'Stopping group execution after destination failure: '
-                'group_id=%s destination_id=%s job_id=%s',
-                group_id, destination_id, job['id'],
+                'Stopping buffered group execution after execution-plan order failure: '
+                'group_id=%s order=%s job_id=%s',
+                group_id, plan_group['order'], job_id,
             )
 
     for job in jobs:
         _set_dispatch_job_progress(job['id'], worker_id, None, 'GROUP')
+
+    if batch_errors:
+        first_error = next(iter(batch_errors.values()))
+        raise DispatchBatchOutcomeError(batch_errors) from first_error
 
 
 def _run_dispatch_group(
@@ -218,11 +526,12 @@ def _run_dispatch_group(
     item_override: dict[str, Any], raw_data: dict[str, Any],
     start_destination_id: int | None = None,
     destination_ids: list[int] | None = None,
+    destination_orders: dict[str, Any] | None = None,
     job_id: int | None = None, worker_id: str | None = None,
     retry_destination_id: int | None = None,
     action_attempts: int = 0,
 ) -> list[dict[str, Any]]:
-    """그룹 내부 Destination을 순차 실행하고 지연된 단계부터 재개한다."""
+    """그룹의 실행 계획을 처리하고 병렬 동작의 미완료 작업부터 재개한다."""
     with F.app.app_context():
         group_item = ModelFPDispatchGroup.get_by_id(int(group_id))
         if group_item is None:
@@ -230,57 +539,43 @@ def _run_dispatch_group(
                 f'Destination 그룹을 찾을 수 없습니다. group_id={group_id}'
             )
 
-        # 비활성화는 신규 이벤트 접수에만 적용하고 이미 등록된 작업은 완료한다.
         if destination_ids:
             snapshot_ids = [int(destination_id) for destination_id in destination_ids]
-            step_rows = db.session.query(ModelFPDestination).filter(
+            destination_rows = db.session.query(ModelFPDestination).filter(
                 ModelFPDestination.id.in_(snapshot_ids)
             ).all()
-            step_by_id = {step.id: step for step in step_rows}
+            destination_by_id = {
+                destination.id: destination for destination in destination_rows
+            }
             missing_ids = [
                 destination_id
                 for destination_id in snapshot_ids
-                if destination_id not in step_by_id
+                if destination_id not in destination_by_id
             ]
             if missing_ids:
                 raise RuntimeError(
-                    f'접수 당시 Destination 단계가 삭제되었습니다. destination_ids={missing_ids}'
+                    f'접수 당시 실행 동작이 삭제되었습니다. destination_ids={missing_ids}'
                 )
-            all_steps = [
-                step_by_id[destination_id].as_dict()
+            destinations = [
+                resolve_destination_config(
+                    destination_by_id[destination_id].as_dict(),
+                    destination_by_id[destination_id].profile.as_dict(),
+                )
                 for destination_id in snapshot_ids
             ]
         else:
-            # 스냅샷이 없는 기존 작업은 현재 그룹의 단계 목록을 사용한다.
-            all_steps = [
-                item.as_dict()
+            destinations = [
+                resolve_destination_config(item.as_dict(), item.profile.as_dict())
                 for item in ModelFPDestination.get_by_group(group_id)
+                if item.enabled
             ]
 
-    if start_destination_id is not None:
-        start_index = next((
-            index for index, item in enumerate(all_steps)
-            if item['id'] == int(start_destination_id)
-        ), None)
-        if start_index is None:
-            raise RuntimeError(
-                f'재개할 Destination 단계를 찾을 수 없습니다. destination_id={start_destination_id}'
-            )
-        steps = (
-            all_steps[start_index:]
-            if destination_ids
-            else [
-                item
-                for index, item in enumerate(all_steps[start_index:], start=start_index)
-                if index == start_index or item.get('enabled')
-            ]
-        )
-    else:
-        steps = (
-            all_steps
-            if destination_ids
-            else [item for item in all_steps if item.get('enabled')]
-        )
+    plan = build_destination_plan(destinations, destination_orders)
+    try:
+        start_order = get_plan_start_order(plan, start_destination_id)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    plan = filter_plan_from_order(plan, start_order)
 
     completed_destination_statuses = {}
     transient_attempt_counts = {}
@@ -304,70 +599,90 @@ def _run_dispatch_group(
                     )
 
     results = []
-    for step in steps:
-        previous_result = completed_destination_statuses.get(step['id'])
-        retry_current_step = (
-            step['id'] == retry_destination_id
-            and (
-                previous_result is None
-                or is_retryable_response({
+    presets = get_destination_presets()
+    for plan_group in plan:
+        plan_group_destinations = plan_group['destinations']
+        active_destinations = []
+        plan_group_failed = False
+        retry_counts = {}
+        for destination in plan_group_destinations:
+            destination_id = int(destination['id'])
+            previous_result = completed_destination_statuses.get(destination_id)
+            if previous_result is not None:
+                if previous_result[0] == 'SUCCESS':
+                    continue
+                if not is_retryable_response({
                     'status': previous_result[0],
                     'status_code': previous_result[1],
-                })
-            )
-        )
-        if previous_result is not None and not retry_current_step:
-            if previous_result[0] != 'SUCCESS':
-                P.logger.error(
-                    'Stopping group execution after destination failure: '
-                    'group_id=%s destination_id=%s',
-                    group_id, step['id'],
-                )
-                break
-            continue
+                }):
+                    plan_group_failed = True
+                    continue
 
-        dispatcher = get_dispatcher(
-            step, get_destination_presets(),
-        )
-        if job_id is not None and dispatcher.worker_queue_stage:
-            raise DispatchDeferred(
-                dispatcher.worker_queue_wait_seconds,
-                step['id'],
-                dispatcher.worker_queue_stage,
-                action_attempts=0,
-                reason=dispatcher.worker_queue_reason,
+            active_destinations.append(destination)
+            retry_counts[destination_id] = max(
+                action_attempts if destination_id == retry_destination_id else 0,
+                transient_attempt_counts.get(destination_id, 0),
             )
 
-        if job_id is not None:
-            _set_dispatch_job_progress(
-                job_id, worker_id, step['id'], RATE_LIMIT_EXECUTION_STAGE
-            )
-        result = run_single_dispatch(
-            fp_item_id=fp_item_id,
-            destination_id=step['id'],
-            item_override=item_override,
-            raw_override=raw_data,
-            job_id=job_id,
-            worker_id=worker_id,
-            retry_count=(
-                max(
-                    action_attempts,
-                    transient_attempt_counts.get(step['id'], 0),
+        if active_destinations:
+            if len(plan_group_destinations) > 1:
+                if job_id is not None:
+                    _set_dispatch_job_progress(
+                        job_id, worker_id, int(plan_group_destinations[0]['id']), 'PARALLEL',
+                    )
+                plan_group_results = _run_parallel_destination_plan_group(
+                    active_destinations,
+                    fp_item_id,
+                    item_override,
+                    raw_data,
+                    job_id,
+                    worker_id,
+                    retry_counts,
                 )
-                if step['id'] == retry_destination_id else 0
-            ),
-        )
-        if result is None:
-            raise RuntimeError(
-                f'Destination 실행 결과가 없습니다. group_id={group_id}, destination_id={step["id"]}'
-            )
-        result.pop('context_data', None)
-        results.append(result)
-        if result.get('status') != 'SUCCESS':
+            else:
+                destination = active_destinations[0]
+                dispatcher = get_dispatcher(destination, presets)
+                if job_id is not None and dispatcher.worker_queue_stage:
+                    raise DispatchDeferred(
+                        dispatcher.worker_queue_wait_seconds,
+                        int(destination['id']),
+                        dispatcher.worker_queue_stage,
+                        action_attempts=retry_counts.get(int(destination['id']), 0),
+                        reason=dispatcher.worker_queue_reason,
+                    )
+                if job_id is not None:
+                    _set_dispatch_job_progress(
+                        job_id, worker_id, int(destination['id']), RATE_LIMIT_EXECUTION_STAGE,
+                    )
+                result = run_single_dispatch(
+                    fp_item_id=fp_item_id,
+                    destination_id=int(destination['id']),
+                    item_override=item_override,
+                    raw_override=raw_data,
+                    job_id=job_id,
+                    worker_id=worker_id,
+                    retry_count=retry_counts.get(int(destination['id']), 0),
+                )
+                if result is None:
+                    raise RuntimeError(
+                        '실행 동작 결과가 없습니다. '
+                        f'group_id={group_id}, destination_id={destination["id"]}'
+                    )
+                plan_group_results = [result]
+
+            for result in plan_group_results:
+                result.pop('context_data', None)
+                results.append(result)
+                if result.get('status') != 'SUCCESS':
+                    plan_group_failed = True
+
+        if plan_group_failed:
             P.logger.error(
-                'Stopping group execution after destination failure: '
-                'group_id=%s destination_id=%s name="%s"',
-                group_id, step['id'], step.get('name'),
+                'Stopping group execution after execution-plan order failure: '
+                'group_id=%s order=%s destination_ids=%s',
+                group_id,
+                plan_group['order'],
+                [int(destination['id']) for destination in plan_group_destinations],
             )
             break
 

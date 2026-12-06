@@ -3,6 +3,7 @@
 // -----------------------------------------------------------------------------
 var groups_cache = [];
 var destinations_cache = [];
+var profiles_cache = [];
 var presets_cache = {};
 var preset_options_cache = [];
 
@@ -179,10 +180,14 @@ $(document).ready(function(){
       }
     });
 
-  // 배포 대상 편집 필드를 그룹 모달 안으로 이동해 모달을 중첩하지 않는다.
-  var destinationFields = $('#destinationModalSource .modal-body').children().detach();
+  // 프로필 설정과 실행 동작별 정책을 각각 실제 편집 모달로 이동한다.
+  var profileFields = $('#profileModalSource').children().detach();
+  $('#profileEditorFields').append(profileFields);
+  $('#profileModalSource').remove();
+
+  var destinationFields = $('#destinationEditorSource').children().detach();
   $('#destinationEditorFields').append(destinationFields);
-  $('#destinationModalSource').remove();
+  $('#destinationEditorSource').remove();
 
 
   load_destinations();

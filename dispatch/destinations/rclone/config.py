@@ -24,6 +24,8 @@ def validate_rclone_rc_url(value: Any) -> str:
 class RcloneConfig(BaseDestinationConfig):
     """Rclone RC 연결과 API 요청 템플릿을 관리한다."""
     default_timeout = 60
+    operations = ({'value': 'refresh', 'label': 'VFS 새로고침'},)
+    default_operation = 'refresh'
     uses_http_templates = False
     supports_path_rules = True
     supports_buffering = True

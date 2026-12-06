@@ -1,4 +1,4 @@
-"""Destination 실행 단계의 요청값 조립과 제한 적용."""
+"""Destination 요청 단계의 요청값 조립과 제한 적용."""
 
 import json
 from typing import Any
@@ -96,6 +96,7 @@ def prepare_step_request(
     request_settings = destination_config.normalize_request_settings(
         server_config.get('request_settings'),
     )
+    # 프로필에는 공통 입력값을 모두 보존하고, 각 요청 단계에서 허용된 값만 적용한다.
     allowed_fields = destination_config.request_steps[step_name]
     override = {
         field: value

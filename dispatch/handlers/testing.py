@@ -44,10 +44,10 @@ class DispatchTestingHandlerMixin:
     def _handle_dispatch_test_single(
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
-        """선택한 Destination 단계를 테스트 실행한다."""
+        """선택한 실행 동작을 테스트 실행한다."""
         try:
             payload = parse_json_object(
-                arg1, label='Destination 테스트 데이터',
+                arg1, label='실행 동작 테스트 데이터',
             )
         except ValueError as exc:
             return {'ret': 'warning', 'msg': str(exc)}

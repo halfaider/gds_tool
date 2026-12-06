@@ -35,43 +35,40 @@
   .log-status-muted { color: #adb5bd; }
   .log-status-pending { color: #ced4da; }
 
-  .destination-step-flow {
+  .execution-plan-flow {
     display: inline-flex;
     align-items: center;
     flex-wrap: wrap;
+    column-gap: 0.4rem;
     row-gap: 0.35rem;
   }
 
-  .destination-step-badge {
+  .execution-plan-order {
     display: inline-flex;
     align-items: center;
-    padding: 0.2rem 0.55rem;
-    border: 1px solid rgba(255, 255, 255, 0.35);
+    overflow: hidden;
+    vertical-align: middle;
+    border: 1px solid rgba(255, 255, 255, 0.3);
     border-radius: 999px;
-    color: inherit;
-    font-size: 0.8rem;
-    line-height: 1.3;
     white-space: nowrap;
   }
 
-  .destination-step-number {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 1.15rem;
-    height: 1.15rem;
-    margin-right: 0.35rem;
-    border-radius: 50%;
-    background: rgba(255, 255, 255, 0.12);
-    font-size: 0.7rem;
-    font-weight: 700;
+  .execution-plan-item {
+    padding: 0.2rem 0.45rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.25;
   }
 
-  .destination-step-connector {
+  .execution-plan-item + .execution-plan-item {
+    border-left: 1px solid rgba(255, 255, 255, 0.25);
+  }
+
+  .execution-plan-connector {
     display: inline-block;
-    width: 0.5rem;
+    width: 0.6rem;
     height: 1px;
-    margin: 0 0.1rem;
+    flex: 0 0 0.6rem;
     background: rgba(255, 255, 255, 0.45);
   }
 
@@ -115,7 +112,7 @@
     padding: 0 !important;
   }
 
-  .event-detail-steps {
+  .event-detail-actions {
     margin-left: 1.25rem;
   }
 
@@ -140,10 +137,35 @@
   }
 </style>
 
+<div class="d-flex justify-content-between align-items-center mb-2">
+  <div>
+    <h5 class="mb-1"><strong>서버 프로필</strong></h5>
+    <div class="text-muted">서버 연결 정보와 인증 설정을 한 번 등록해 여러 배포 그룹에서 공유합니다.</div>
+  </div>
+  <button id="add_profile_btn" class="btn btn-sm btn-primary">+ 프로필 추가</button>
+</div>
+
+<div class="table-responsive">
+  <table class="table table-sm table-hover">
+    <thead>
+      <tr>
+        <th class="text-right" style="width:70px;">ID</th>
+        <th style="width:180px;">유형</th>
+        <th>프로필</th>
+        <th>사용 동작</th>
+        <th class="text-right text-nowrap" style="width:180px;">작업</th>
+      </tr>
+    </thead>
+    <tbody id="server_profile_list_tbody"></tbody>
+  </table>
+</div>
+
+<hr class="my-4">
+
 <div class="d-flex justify-content-between align-items-center">
   <div>
     <h5 class="mb-1"><strong>배포 그룹 관리</strong></h5>
-    <div class="text-muted">조건에 맞는 그룹은 병렬 실행하고, 그룹 내부의 배포 단계는 등록 순서대로 실행합니다.</div>
+    <div class="text-muted">조건에 맞는 그룹은 병렬 실행하며, 각 그룹은 설정된 실행 계획에 따라 동작을 실행합니다.</div>
   </div>
   <div>
     <button id="open_inject_btn" class="btn btn-sm btn-outline-info mr-1">수동 데이터 주입 테스트</button>
@@ -158,7 +180,7 @@
         <th class="text-right" style="width:70px;">ID</th>
         <th style="width:60px;">활성</th>
         <th style="width:180px;">그룹</th>
-        <th>실행 순서</th>
+        <th>실행 계획</th>
         <th style="width:150px;">조건</th>
         <th class="text-right text-nowrap" style="width:180px;">작업</th>
       </tr>
@@ -172,7 +194,7 @@
 <div class="d-flex justify-content-between align-items-center mb-2">
   <div>
     <h5 class="mb-1"><strong>배포 실행 이력</strong></h5>
-    <div class="text-muted">GDS 변경 이벤트 하나당 한 건으로 표시합니다. 상세에서 해당 이벤트로 실행된 배포 그룹과 단계별 상태를 확인할 수 있습니다.</div>
+    <div class="text-muted">GDS 변경 이벤트 하나당 한 건으로 표시합니다. 상세에서 해당 이벤트로 실행된 배포 그룹과 실행 동작별 상태를 확인할 수 있습니다.</div>
   </div>
 </div>
 
@@ -191,7 +213,6 @@
     <option value="all">상태 전체</option>
     <option value="PENDING">대기</option>
     <option value="RUNNING">전송 중</option>
-    <option value="RATE_LIMIT_CHECK">전송 준비</option>
     <option value="SUCCESS">성공</option>
     <option value="PARTIAL">일부 실패</option>
     <option value="FAILED">실패</option>
@@ -319,20 +340,20 @@
 
         <hr>
         <div class="d-flex justify-content-between align-items-center mb-2">
-          <label class="mb-0"><strong>실행 단계</strong></label>
-          <button type="button" id="add_group_destination_btn" class="btn btn-sm btn-primary">+ 단계 추가</button>
+          <label class="mb-0"><strong>실행 계획</strong></label>
+          <button type="button" id="add_group_destination_btn" class="btn btn-sm btn-primary">+ 동작 추가</button>
         </div>
-        <div id="group_steps_container"></div>
-        <div class="form-text text-muted">실행 단계는 등록된 순서대로 실행됩니다. 위·아래 화살표로 실행 순서를 변경할 수 있습니다.</div>
+        <div id="execution_plan_container"></div>
+        <div class="form-text text-muted">실행 계획은 순서가 낮은 동작부터 진행합니다. 같은 순서의 동작은 병렬 실행하며, 모두 완료된 후 다음 순서로 진행합니다.</div>
         <div id="destinationEditor" class="rounded p-3 mt-3" style="display:none;">
           <hr class="mt-0">
           <div class="d-flex justify-content-between align-items-center">
-            <h6 id="destinationEditorTitle" class="mb-0">배포 단계 추가</h6>
+            <h6 id="destinationEditorTitle" class="mb-0">실행 동작 추가</h6>
             <button type="button" id="close_destination_editor_btn" class="btn btn-sm btn-secondary">편집 닫기</button>
           </div>
           <div id="destinationEditorFields"></div>
           <div class="text-right mt-3">
-            <button type="button" id="save_destination_btn" class="btn btn-sm btn-primary">단계 저장</button>
+            <button type="button" id="save_destination_btn" class="btn btn-sm btn-primary">동작 저장</button>
           </div>
         </div>
       </div>
@@ -344,141 +365,174 @@
   </div>
 </div>
 
-<!-- 그룹 모달에 삽입할 배포 단계 설정 필드 -->
-<div id="destinationModalSource" style="display:none;">
-  <div class="modal-body">
-        <input type="hidden" id="destination_id" value="">
-        <input type="hidden" id="destination_group_id" value="">
-        <div class="form-row">
-          <div class="form-group col-md-4">
-            <label><strong>배포 유형</strong></label>
-            <select id="destination_server_type" class="form-control form-control-sm"></select>
-          </div>
-          <div class="form-group col-md-6">
-            <label><strong>배포 대상 이름</strong></label>
-            <input type="text" id="destination_name" class="form-control form-control-sm" placeholder="예: 변경사항 알림">
-          </div>
-          <div class="form-group col-md-2">
-            <label for="destination_enabled"><strong>활성</strong></label>
-            <div class="text-left mb-0">
-              <input id="destination_enabled" name="destination_enabled" type="checkbox" class="destination-toggle" data-toggle="toggle" data-size="small" data-width="80" checked>
-            </div>
-          </div>
-        </div>
+<!-- 서버 프로필 편집 모달 -->
+<div class="modal fade" id="profileModal" tabindex="-1" role="dialog" aria-hidden="true">
+  <div class="modal-dialog modal-lg" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 id="profileEditorTitle" class="modal-title">서버 프로필 추가</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="닫기"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div id="profileEditorFields" class="modal-body"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-sm btn-secondary" data-dismiss="modal">닫기</button>
+        <button type="button" id="save_profile_btn" class="btn btn-sm btn-primary">프로필 저장</button>
+      </div>
+    </div>
+  </div>
+</div>
 
-        <div class="form-group">
-          <label><strong>설명</strong></label>
-          <input type="text" id="destination_description" class="form-control form-control-sm" placeholder="선택 사항">
-        </div>
+<!-- 서버 프로필 편집 필드 원본 -->
+<div id="profileModalSource" style="display:none;">
+  <input type="hidden" id="profile_id" value="">
+  <div class="form-row">
+    <div class="form-group col-md-4">
+      <label><strong>서버 유형</strong></label>
+      <select id="destination_server_type" class="form-control form-control-sm"></select>
+    </div>
+    <div class="form-group col-md-8">
+      <label><strong>프로필 이름</strong></label>
+      <input type="text" id="profile_name" class="form-control form-control-sm" placeholder="예: Plex 영화 서버">
+    </div>
+  </div>
+  <div class="form-group">
+    <label><strong>설명</strong></label>
+    <input type="text" id="profile_description" class="form-control form-control-sm" placeholder="선택 사항">
+  </div>
 
-        <div class="form-row destination-type-settings" id="destination_service_bookoasis_fields" data-destination-ui-type="bookoasis" style="display:none;">
-            <div class="form-group col-md-12">
-              <label><strong>라이브러리 ID / 경로 매핑 (JSON)</strong></label>
-              <textarea id="destination_service_bookoasis_library_mappings" class="form-control form-control-sm" rows="4" spellcheck="false" placeholder='{"success":true,"libraries":[{"id":"home","name":"전체보기","physical_path":""},{"id":1,"name":"판타지 소설","physical_path":"/data/novel","content_kind":"novel","content_kind_name":"소설"}],"kinds":[{"code":"manga","name":"만화"},{"code":"novel","name":"소설"}]}'></textarea>
-              <div class="form-text text-muted">
-                브라우저에서 BookOasis에 로그인한 뒤 <code>/api/media/libraries?type=general</code>을 열어 응답 JSON 전체를 그대로 붙여넣으세요.
-              </div>
-            </div>
-        </div>
+  <div class="form-row destination-type-settings" id="destination_service_bookoasis_fields" data-destination-ui-type="bookoasis" style="display:none;">
+    <div class="form-group col-md-12">
+      <label><strong>라이브러리 ID / 경로 매핑 (JSON)</strong></label>
+      <textarea id="destination_service_bookoasis_library_mappings" class="form-control form-control-sm" rows="4" spellcheck="false" placeholder='{"libraries":[{"id":1,"physical_path":"/data/novel"}]}'></textarea>
+      <div class="form-text text-muted">
+        BookOasis의 <code>/api/media/libraries?type=general</code> 응답 JSON을 붙여넣으세요.
+      </div>
+    </div>
+  </div>
 
-        <div id="destination_http_request_settings">
-        <div class="form-row" id="destination_http_connection_row">
-          <div class="form-group col-md-2">
-            <label><strong>HTTP 메서드</strong></label>
-            <select id="destination_method" class="form-control form-control-sm">
-              <option value="GET">GET</option>
-              <option value="POST" selected>POST</option>
-              <option value="PUT">PUT</option>
-              <option value="DELETE">DELETE</option>
-              <option value="PATCH">PATCH</option>
-            </select>
-          </div>
-          <div class="form-group col-auto">
-            <label for="destination_verify_ssl"><strong>SSL 검증</strong></label>
-            <div class="text-left mb-0">
-              <input id="destination_verify_ssl" name="destination_verify_ssl" type="checkbox" class="destination-toggle" data-toggle="toggle" data-size="small" data-width="65" checked>
-            </div>
-          </div>
-          <div class="form-group col">
-            <label><strong>URL</strong></label>
-            <input type="text" id="destination_url_template" class="form-control form-control-sm" placeholder="http://127.0.0.1:9999">
-            <div class="form-text text-muted">민감한 내용은 가려지며 수정하지 않으면 기존 값이 유지됩니다. 수정시 전체 URL을 다시 입력하세요. Jinja2 템플릿을 사용할 수 있습니다.</div>
-          </div>
+  <div id="destination_http_request_settings">
+    <div class="form-row" id="destination_http_connection_row">
+      <div class="form-group col-md-2">
+        <label><strong>HTTP 메서드</strong></label>
+        <select id="destination_method" class="form-control form-control-sm">
+          <option value="GET">GET</option>
+          <option value="POST" selected>POST</option>
+          <option value="PUT">PUT</option>
+          <option value="HEAD">HEAD</option>
+          <option value="DELETE">DELETE</option>
+          <option value="PATCH">PATCH</option>
+        </select>
+      </div>
+      <div class="form-group col-auto">
+        <label for="destination_verify_ssl"><strong>SSL 검증</strong></label>
+        <div class="text-left mb-0">
+          <input id="destination_verify_ssl" name="destination_verify_ssl" type="checkbox" class="destination-toggle" data-toggle="toggle" data-size="small" data-width="65" checked>
         </div>
+      </div>
+      <div class="form-group col">
+        <label><strong>서버 URL</strong></label>
+        <input type="text" id="destination_url_template" class="form-control form-control-sm" placeholder="http://127.0.0.1:32400">
+        <div class="form-text text-muted">민감한 내용은 가려지며 수정하지 않으면 기존 값이 유지됩니다. Jinja2 템플릿을 사용할 수 있습니다.</div>
+      </div>
+    </div>
 
-        <div class="form-row" id="destination_http_headers_row">
-          <div class="form-group col-md-6">
-            <label><strong>Headers</strong></label>
-            <textarea id="destination_headers_template" class="form-control form-control-sm" rows="3"></textarea>
-            <div class="form-text text-muted">JSON 또는 Key: Value 형식으로 입력합니다. Jinja2 템플릿을 사용할 수 있습니다.</div>
-          </div>
-          <div class="form-group col-md-6">
-            <label><strong>Query Params</strong></label>
-            <textarea id="destination_params_template" class="form-control form-control-sm" rows="3"></textarea>
-            <div class="form-text text-muted">JSON 또는 Key: Value 형식으로 입력합니다. Jinja2 템플릿을 사용할 수 있습니다.</div>
-          </div>
-        </div>
+    <div class="form-row" id="destination_http_headers_row">
+      <div class="form-group col-md-6">
+        <label><strong>Headers</strong></label>
+        <textarea id="destination_headers_template" class="form-control form-control-sm" rows="3"></textarea>
+        <div class="form-text text-muted">JSON 또는 Key: Value 형식으로 입력합니다. Jinja2 템플릿을 사용할 수 있습니다.</div>
+      </div>
+      <div class="form-group col-md-6">
+        <label><strong>Query Params</strong></label>
+        <textarea id="destination_params_template" class="form-control form-control-sm" rows="3"></textarea>
+        <div class="form-text text-muted">JSON 또는 Key: Value 형식으로 입력합니다. Jinja2 템플릿을 사용할 수 있습니다.</div>
+      </div>
+    </div>
 
-        <div class="form-row">
-          <div class="form-group col-md-2" id="destination_body_type_group">
-            <label><strong>Body 형식</strong></label>
-            <select id="destination_body_type" class="form-control form-control-sm">
-              <option value="none">None</option>
-              <option value="json" selected>JSON</option>
-              <option value="form">Form</option>
-              <option value="raw">Raw Text</option>
-            </select>
-          </div>
-          <div class="form-group col-md-10" id="destination_body_template_group">
-            <label><strong>Body 템플릿</strong></label>
-            <textarea id="destination_body_template" class="form-control form-control-sm" rows="4"></textarea>
-            <div class="form-text text-muted">Jinja2 템플릿을 사용할 수 있습니다. 사용 가능한 변수와 필터는 GDS 변경사항 매뉴얼을 참고하세요.</div>
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="form-group col-md-4">
-            <label><strong>Rate Limit 허용 횟수</strong></label>
-            <input type="number" id="destination_rate_limit_count" class="form-control form-control-sm" value="2" min="0">
-            <div class="form-text text-muted">0 = 무제한</div>
-          </div>
-          <div class="form-group col-md-4">
-            <label><strong>Rate Limit 기준 시간 (초)</strong></label>
-            <input type="number" id="destination_rate_limit_period" class="form-control form-control-sm" value="1" min="1">
-            <div class="form-text text-muted">설정한 기준 시간 동안 허용 횟수만큼 요청할 수 있습니다. 예: 2초에 10회 설정 시 2초 동안 최대 10회 요청</div>
-          </div>
-          <div class="form-group col-md-4">
-            <label><strong>요청 타임아웃 (초)</strong></label>
-            <input type="number" id="destination_timeout" class="form-control form-control-sm" value="60" min="0" max="300">
-            <div class="form-text text-muted">0 = 전역 기본 타임아웃 상속</div>
-          </div>
-        </div>
-        <div class="" id="destination_buffer_settings">
-          <label><strong>이벤트 버퍼링</strong></label>
-          <div class="form-text text-muted">
-            각 배포 단계에 도달했을 때 같은 부모 폴더의 이벤트를 모읍니다. Batch는 첫 이벤트 이후, Debounce는 마지막 이벤트 이후 대기 시간이 지나면 처리하며 이벤트가 계속 들어와도 최초 이벤트부터 1시간이 지나면 처리합니다.
-          </div>
-          <div class="form-row">
-            <div class="form-group col-md-6">
-              <label for="destination_buffer_strategy">처리 방식</label>
-              <select id="destination_buffer_strategy" class="form-control form-control-sm">
-                <option value="batch">Batch (고정 주기)</option>
-                <option value="debounce">Debounce (이벤트 대기)</option>
-              </select>
-            </div>
-            <div class="form-group col-md-6">
-              <label for="destination_buffer_interval">대기 시간 (초)</label>
-              <input type="number" id="destination_buffer_interval" class="form-control form-control-sm" min="0" max="86400" step="0.5" value="0">
-              <div class="form-text text-muted">0 = 버퍼링 사용 안 함</div>
-            </div>
-          </div>
-        </div>
-        <div id="destination_http_path_settings">
-          <div class="form-group">
-            <label><strong>경로 치환 규칙</strong></label>
-            <textarea id="destination_path_rules" class="form-control form-control-sm" rows="2" placeholder="/ROOT/GDRIVE|/mnt/gds"></textarea>
-            <div class="form-text text-muted">원본|대상 형식으로 입력하고 여러 규칙은 줄바꿈으로 구분합니다.</div>
-          </div>
-        </div>
+    <div class="form-row">
+      <div class="form-group col-md-2" id="destination_body_type_group">
+        <label><strong>Body 형식</strong></label>
+        <select id="destination_body_type" class="form-control form-control-sm">
+          <option value="none">None</option>
+          <option value="json" selected>JSON</option>
+          <option value="form">Form</option>
+          <option value="raw">Raw Text</option>
+        </select>
+      </div>
+      <div class="form-group col-md-10" id="destination_body_template_group">
+        <label><strong>Body 템플릿</strong></label>
+        <textarea id="destination_body_template" class="form-control form-control-sm" rows="4"></textarea>
+        <div class="form-text text-muted">Jinja2 템플릿을 사용할 수 있습니다. 사용 가능한 변수와 필터는 GDS 변경사항 매뉴얼을 참고하세요.</div>
+      </div>
+    </div>
+  </div>
+  <div id="profile_path_rules_group" class="form-group">
+    <label><strong>경로 치환 규칙</strong></label>
+    <textarea id="profile_path_rules" class="form-control form-control-sm" rows="2" placeholder="/ROOT/GDRIVE|/mnt/gds"></textarea>
+    <div class="form-text text-muted">이 서버 프로필을 사용하는 모든 실행 동작에 공통 적용됩니다. 원본|대상 형식으로 입력하고 여러 규칙은 줄바꿈으로 구분합니다.</div>
+  </div>
+</div>
+
+<!-- 그룹의 실행 계획에 추가할 동작 편집 필드 -->
+<div id="destinationEditorSource" style="display:none;">
+  <input type="hidden" id="destination_id" value="">
+  <input type="hidden" id="destination_group_id" value="">
+  <div class="form-row">
+    <div class="form-group col-md-6">
+      <label><strong>서버 프로필</strong></label>
+      <select id="destination_profile_id" class="form-control form-control-sm"></select>
+      <div class="form-text text-muted">서버 주소와 인증 정보는 선택한 프로필에서 가져옵니다.</div>
+    </div>
+    <div class="form-group col-md-6" id="destination_operation_group">
+      <label for="destination_operation"><strong>실행 동작</strong></label>
+      <select id="destination_operation" class="form-control form-control-sm"></select>
+    </div>
+  </div>
+  <div class="form-row">
+    <div class="form-group col-md-9">
+      <label><strong>동작 이름</strong></label>
+      <input type="text" id="destination_name" class="form-control form-control-sm" placeholder="예: 영화 스캔">
+    </div>
+    <div class="form-group col-md-3">
+      <label for="destination_enabled"><strong>활성</strong></label>
+      <div class="text-left mb-0">
+        <input id="destination_enabled" name="destination_enabled" type="checkbox" class="destination-toggle" data-toggle="toggle" data-size="small" data-width="80" checked>
+      </div>
+    </div>
+  </div>
+  <div class="form-row">
+    <div class="form-group col-md-4">
+      <label><strong>Rate Limit 허용 횟수</strong></label>
+      <input type="number" id="destination_rate_limit_count" class="form-control form-control-sm" value="2" min="0">
+      <div class="form-text text-muted">0 = 무제한</div>
+    </div>
+    <div class="form-group col-md-4">
+      <label><strong>Rate Limit 기준 시간 (초)</strong></label>
+      <input type="number" id="destination_rate_limit_period" class="form-control form-control-sm" value="1" min="1">
+    </div>
+    <div class="form-group col-md-4">
+      <label><strong>요청 타임아웃 (초)</strong></label>
+      <input type="number" id="destination_timeout" class="form-control form-control-sm" value="60" min="0" max="300">
+      <div class="form-text text-muted">0 = 전역 기본 타임아웃 상속</div>
+    </div>
+  </div>
+  <div id="destination_buffer_settings">
+    <label><strong>이벤트 버퍼링</strong></label>
+    <div class="form-text text-muted">
+      같은 부모 폴더의 이벤트를 모읍니다. Batch는 첫 이벤트, Debounce는 마지막 이벤트 기준으로 대기합니다.
+    </div>
+    <div class="form-row">
+      <div class="form-group col-md-6">
+        <label for="destination_buffer_strategy">처리 방식</label>
+        <select id="destination_buffer_strategy" class="form-control form-control-sm">
+          <option value="batch">Batch (고정 주기)</option>
+          <option value="debounce">Debounce (이벤트 대기)</option>
+        </select>
+      </div>
+      <div class="form-group col-md-6">
+        <label for="destination_buffer_interval">대기 시간 (초)</label>
+        <input type="number" id="destination_buffer_interval" class="form-control form-control-sm" min="0" max="86400" step="0.5" value="0">
+        <div class="form-text text-muted">0 = 버퍼링 사용 안 함</div>
       </div>
     </div>
   </div>
@@ -578,6 +632,7 @@
 <script src="{{ url_for('.static', filename='dispatch/groups.js') }}"></script>
 <script src="{{ url_for('.static', filename='dispatch/destination_registry.js') }}"></script>
 <script src="{{ url_for('.static', filename='dispatch/destinations/bookoasis.js') }}"></script>
+<script src="{{ url_for('.static', filename='dispatch/profiles.js') }}"></script>
 <script src="{{ url_for('.static', filename='dispatch/destination.js') }}"></script>
 <script src="{{ url_for('.static', filename='dispatch/testing.js') }}"></script>
 <script src="{{ url_for('.static', filename='dispatch/history.js') }}"></script>

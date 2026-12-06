@@ -99,6 +99,8 @@ def get_destination_ui_options(
 
         option.update({
             'destination_ui_type': config.destination_ui_type,
+            'operations': [dict(item) for item in config.operations],
+            'default_operation': config.default_operation,
             'default_timeout': timeout,
             'default_buffer_strategy': (
                 buffer.get('strategy') or config.default_buffer_strategy

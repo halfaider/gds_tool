@@ -139,6 +139,10 @@ def _post_rclone_vfs(
         timeout=timeout,
         verify_ssl=bool(destination_dict.get('verify_ssl', True)),
         protected_headers=('content-type',),
+        protected_body_fields=tuple(
+            key for key in request_payload
+            if key.casefold().startswith(('file', 'dir'))
+        ),
     )
     request_headers = prepared['headers']
     actual_body = prepared['body']
@@ -156,6 +160,7 @@ def _post_rclone_vfs(
     }
     response = None
     try:
+        # Rclone RC API는 프로필의 Body 형식 선택과 무관하게 JSON 요청만 사용한다.
         response = send_http_request(
             'POST',
             endpoint,
@@ -383,15 +388,117 @@ def _forget_rclone_vfs(
         ) from exc
 
 
+def _forget_rclone_vfs_batch(
+    items: list[dict[str, Any]],
+    destination_dict: dict[str, Any],
+    timeout: int | None = None,
+) -> dict[str, Any]:
+    """삭제 이벤트의 파일·디렉터리 경로를 하나의 VFS forget 요청으로 무효화한다."""
+    if not items:
+        raise ValueError('Rclone forget 배치에 처리할 이벤트가 없습니다.')
+
+    payload: dict[str, str] = {}
+    forgotten_paths = set()
+    seen_paths = set()
+    file_index = 0
+    dir_index = 0
+    first_item = items[0]
+    context = _get_rclone_vfs_context(
+        first_item, destination_dict, 'forget', timeout,
+    )
+    endpoint = context['endpoint']
+    request_timeout = context['timeout']
+
+    for item in items:
+        scan_mode = str(item.get('scan_mode') or '').upper()
+        if scan_mode not in ('REMOVE_FILE', 'REMOVE_FOLDER'):
+            raise ValueError(
+                f'Rclone forget 배치에 삭제 이외의 작업이 포함되었습니다: {scan_mode}'
+            )
+        item_context = _get_rclone_vfs_context(
+            item, destination_dict, 'forget', timeout,
+        )
+        if item_context['endpoint'] != endpoint:
+            raise ValueError('Rclone forget 배치의 요청 주소가 일치하지 않습니다.')
+
+        relative_path = item_context['relative_path']
+        path_key = 'file' if scan_mode == 'REMOVE_FILE' else 'dir'
+        path_identity = (path_key, relative_path)
+        if path_identity in seen_paths:
+            continue
+        seen_paths.add(path_identity)
+        forgotten_paths.add(relative_path)
+
+        if path_key == 'file':
+            file_index += 1
+            key = 'file' if file_index == 1 else f'file{file_index}'
+        else:
+            dir_index += 1
+            key = 'dir' if dir_index == 1 else f'dir{dir_index}'
+        payload[key] = relative_path
+
+    if not payload:
+        raise ValueError('Rclone forget 배치에 유효한 삭제 경로가 없습니다.')
+
+    request_data = _RcloneRequestData(payload, destination_dict, first_item)
+    request_log: dict[str, str | None] = {}
+    try:
+        status_code, result, request_log = _post_rclone_vfs(
+            endpoint, request_data, request_timeout, 'forget',
+        )
+        forgotten = result.get('forgotten')
+        if not isinstance(forgotten, list):
+            raise RcloneVFSRefreshError(
+                'Rclone VFS forget 응답에 forgotten 목록이 없습니다.',
+                status_code=status_code,
+                request_url=endpoint,
+                **request_log,
+            )
+        if not forgotten_paths.issubset(set(forgotten)):
+            missing_paths = sorted(forgotten_paths - set(forgotten))
+            raise RcloneVFSRefreshError(
+                f'Rclone VFS forget 응답에 일부 경로가 없습니다: {missing_paths}',
+                status_code=status_code,
+                request_url=endpoint,
+                **request_log,
+            )
+        return _log_rclone_vfs_success(
+            'forget', endpoint, status_code, request_data,
+            f'{len(forgotten_paths)}개 경로',
+        )
+    except Exception as exc:
+        status_code = getattr(exc, 'status_code', None)
+        failure_status = getattr(exc, 'failure_status', 'ERROR')
+        if isinstance(exc, requests.Timeout):
+            failure_status = 'TIMEOUT'
+        elif isinstance(exc, requests.ConnectionError):
+            failure_status = 'NETWORK_ERROR'
+        error_request_log = _get_request_log_from_error(exc)
+        if not any(error_request_log.values()):
+            error_request_log = request_log
+        P.logger.warning(
+            'Rclone VFS batch forget failed: %s',
+            mask_sensitive_text(exc),
+        )
+        raise RcloneVFSRefreshError(
+            f'Rclone VFS forget 배치 실패: {mask_sensitive_text(exc)}',
+            status_code=status_code,
+            request_url=getattr(exc, 'request_url', '') or endpoint,
+            failure_status=failure_status,
+            retry_after=getattr(exc, 'retry_after', 0.0),
+            detail=getattr(exc, 'detail', str(exc)),
+            **error_request_log,
+        ) from exc
+
+
 def _refresh_rclone_vfs(
     item_dict: dict[str, Any], destination_dict: dict[str, Any], timeout: int | None = None,
 ) -> dict[str, Any]:
-    """파일/폴더 메타데이터에 맞춰 비루트 경로의 Rclone VFS 캐시를 갱신한다."""
+    """파일/폴더 구분 없이 가장 가까운 비루트 부모 디렉터리의 VFS 캐시를 갱신한다."""
     endpoint_name = 'refresh'
     context = _get_rclone_vfs_context(item_dict, destination_dict, endpoint_name, timeout)
     endpoint = context['endpoint']
     relative_path = context['relative_path']
-    is_folder = item_dict.get('is_folder') if isinstance(item_dict.get('is_folder'), bool) else None
     request_timeout = context['timeout']
 
     last_error = None
@@ -408,8 +515,8 @@ def _refresh_rclone_vfs(
                 detail='원격 리모트 루트까지 도달했으며 갱신에 성공한 하위 경로가 없습니다.',
             )
 
-        # 대상이 파일이거나 is_folder 정보가 없으면 상위 디렉터리를 차례로 갱신한다.
-        # 원격 리모트 루트는 성공 후보에서 제외한다.
+        # 파일/폴더 구분 없이 가장 가까운 부모 디렉터리부터 갱신한다.
+        # 원격 리모트 루트와 대상 경로 자체는 성공 후보에서 제외한다.
         parent_paths = []
         parent_path = posixpath.dirname(relative_path) or '.'
         while parent_path not in ('', '.'):
@@ -466,52 +573,6 @@ def _refresh_rclone_vfs(
                     continue
                 raise
 
-        if is_folder is True:
-            # 부모 경로가 있으면 먼저 갱신하고, 원격 루트 바로 아래 폴더는 대상을 직접 확인한다.
-            if parent_paths and not parent_success:
-                if last_parent_error:
-                    raise last_parent_error
-                raise RcloneVFSRefreshError(
-                    'Rclone VFS refresh 실패: 원격 리모트 루트에 도달하기 전 갱신에 성공한 상위 디렉터리가 없습니다.',
-                    request_url=endpoint,
-                    detail='원격 리모트 루트에 도달하기 전 갱신에 성공한 상위 디렉터리가 없습니다.',
-                    **last_request_log,
-                )
-
-            # 폴더임이 확인된 경우 부모 갱신만으로 성공 처리하지 않고 대상 폴더도 갱신한다.
-            request_data = _make_rclone_refresh_request(relative_path)
-            request_data = _RcloneRequestData(request_data, destination_dict, item_dict)
-            status_code, result, request_log = _post_rclone_vfs(
-                endpoint, request_data, request_timeout, endpoint_name,
-            )
-            last_request_log = request_log
-            refresh_results = result.get('result')
-            if not isinstance(refresh_results, dict):
-                raise RcloneVFSRefreshError(
-                    'Rclone VFS refresh 응답에 result 객체가 없습니다.',
-                    status_code=status_code,
-                    request_url=endpoint,
-                    **request_log,
-                )
-            target_result = (
-                refresh_results.get(relative_path)
-                or refresh_results.get('/' + relative_path.lstrip('/'))
-            )
-            if not isinstance(target_result, str) or target_result.strip().lower() != 'ok':
-                detail = str(target_result or 'directory does not exist')
-                raise RcloneVFSRefreshError(
-                    f'Rclone VFS refresh 실패 ({relative_path}): {detail}',
-                    status_code=status_code,
-                    request_url=endpoint,
-                    detail=f'{relative_path}: {detail}',
-                    **request_log,
-                )
-            action_path = relative_path
-            return _log_rclone_vfs_success(
-                endpoint_name, endpoint, status_code, request_data, action_path,
-            )
-
-        # is_folder=False 또는 정보 없음: 루트 외부모 경로 중 하나라도 갱신되면 성공이다.
         if parent_success:
             status_code, request_data, refreshed_path = parent_success
             action_path = refreshed_path
@@ -579,6 +640,7 @@ def _execute_rclone_vfs(
 def execute_rclone_destination(
     destination_dict: dict[str, Any], item_dict: dict[str, Any],
     raw_data: dict[str, Any] | None = None,
+    default_timeout: int = 60,
 ) -> dict[str, Any]:
     """Rclone VFS 실행 결과를 일반 Destination과 같은 이력 구조로 변환한다."""
     started_at = time.monotonic()
@@ -612,7 +674,12 @@ def execute_rclone_destination(
         'elapsed_ms': 0,
     }
     try:
-        result = _execute_rclone_vfs(item_snapshot, destination_dict)
+        timeout = int(
+            destination_dict.get('timeout') or default_timeout or 60
+        )
+        result = _execute_rclone_vfs(
+            item_snapshot, destination_dict, timeout=timeout,
+        )
         log_data.update({
             'status': 'SUCCESS',
             'status_code': result.get('status_code'),
@@ -643,7 +710,9 @@ def execute_rclone_destination(
 
 
 def execute_rclone_batch_destination(
-    destination_dict: dict[str, Any], items: list[dict[str, Any]],
+    destination_dict: dict[str, Any],
+    items: list[dict[str, Any]],
+    default_timeout: int = 60,
 ) -> dict[str, Any]:
     """같은 부모 폴더의 GDS 이벤트를 Rclone VFS 작업 하나로 처리한다."""
     started_at = time.monotonic()
@@ -671,46 +740,52 @@ def execute_rclone_batch_destination(
     }
     operations = []
     try:
-        # 삭제 이벤트는 대상 파일/폴더 단위로 forget하되, 폴더 refresh는 마지막에 한 번만 실행한다.
-        for item in items:
-            scan_mode = str(item.get('scan_mode') or 'ADD').upper()
-            if scan_mode not in ('REMOVE_FILE', 'REMOVE_FOLDER'):
-                continue
-            result = _forget_rclone_vfs(
-                item, destination_dict, allow_missing=True,
+        timeout = int(
+            destination_dict.get('timeout') or default_timeout or 60
+        )
+        delete_items = [
+            item for item in items
+            if str(item.get('scan_mode') or '').upper()
+            in ('REMOVE_FILE', 'REMOVE_FOLDER')
+        ]
+        refresh_items = [
+            item for item in items
+            if str(item.get('scan_mode') or '').upper()
+            not in ('REMOVE_FILE', 'REMOVE_FOLDER')
+        ]
+
+        forget_result = None
+        if delete_items:
+            # 파일·폴더 삭제 경로를 유형별 다중 필드로 한 번에 무효화한다.
+            forget_result = _forget_rclone_vfs_batch(
+                delete_items, destination_dict, timeout=timeout,
             )
             operations.append({
                 'action': 'forget',
-                'request': result.get('request_body') or {},
-                'status_code': result.get('status_code'),
+                'request': forget_result.get('request_body') or {},
+                'status_code': forget_result.get('status_code'),
             })
 
-        # 모든 이벤트가 공유하는 부모 폴더 캐시를 한 번 무효화한다.
-        folder_item = dict(items[-1])
-        folder_item['gds_path'] = folder_path
-        folder_item['scan_mode'] = 'REMOVE_FOLDER'
-        # 배치 키는 이벤트들의 공통 부모 경로이므로 항상 폴더 대상이다.
-        folder_item['is_folder'] = True
-        forget_result = _forget_rclone_vfs(
-            folder_item, destination_dict, allow_missing=True,
-        )
-        operations.append({
-            'action': 'forget_parent',
-            'request': forget_result.get('request_body') or {},
-            'status_code': forget_result.get('status_code'),
-        })
+        refresh_result = None
+        if refresh_items:
+            # ADD/REFRESH가 포함된 경우에만 공통 부모 폴더를 새로 읽는다.
+            refresh_result = _refresh_rclone_vfs(
+                refresh_items[0], destination_dict, timeout=timeout,
+            )
+            operations.append({
+                'action': 'refresh',
+                'request': refresh_result.get('request_body') or {},
+                'status_code': refresh_result.get('status_code'),
+            })
 
-        # 단건 실행과 동일하게 폴더 대상 여부를 반영해 부모 및 대상 경로를 갱신한다.
-        refresh_result = _refresh_rclone_vfs(folder_item, destination_dict)
-        operations.append({
-            'action': 'refresh',
-            'request': refresh_result.get('request_body') or {},
-            'status_code': refresh_result.get('status_code'),
-        })
+        final_result = refresh_result or forget_result
+        if final_result is None:
+            raise ValueError('Rclone 배치에 처리할 이벤트가 없습니다.')
+
         log_data.update({
             'status': 'SUCCESS',
-            'status_code': refresh_result.get('status_code'),
-            'request_url': mask_sensitive_url(refresh_result.get('request_url') or ''),
+            'status_code': final_result.get('status_code'),
+            'request_url': mask_sensitive_url(final_result.get('request_url') or ''),
             'request_body': truncate_text(json.dumps(operations, ensure_ascii=False)),
         })
         P.logger.info(
@@ -782,7 +857,9 @@ class RcloneDispatcher(BaseDispatcher):
         self, destination: dict[str, Any], item: dict[str, Any],
         raw: dict[str, Any], default_timeout: int = 10,
     ) -> dict[str, Any]:
-        return execute_rclone_destination(destination, item, raw)
+        return execute_rclone_destination(
+            destination, item, raw, default_timeout=default_timeout,
+        )
 
     def execute_batch(
         self, destination: dict[str, Any], events: list[dict[str, Any]],
@@ -791,7 +868,9 @@ class RcloneDispatcher(BaseDispatcher):
         if not events:
             return []
         result = execute_rclone_batch_destination(
-            destination, [event.get('item_data') or {} for event in events],
+            destination,
+            [event.get('item_data') or {} for event in events],
+            default_timeout=default_timeout,
         )
         return [dict(result) for _ in events]
 
