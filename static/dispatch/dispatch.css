@@ -96,7 +96,11 @@
 }
 
 .event-detail-actions {
+  box-sizing: border-box;
+  width: calc(100% - 1.25rem);
+  max-width: calc(100% - 1.25rem);
   margin-left: 1.25rem;
+  overflow-x: auto;
 }
 
 .event-detail-group .event-detail-table {

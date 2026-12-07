@@ -39,8 +39,10 @@ KNOWN_FILE_EXTENSIONS = frozenset({
     # Images
     '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp',
     # Metadata
-    '.yaml', '.yml',
+    '.yaml', '.yml', '.json', '.nfo',
 })
+METADATA_FILE_EXTENSIONS = frozenset({'.yaml', '.yml', '.json', '.nfo'})
+METADATA_REFRESH_SCAN_MODES = frozenset({'ADD', 'REFRESH'})
 
 
 def _normalize_path(path: str) -> tuple[Any, str]:
@@ -48,6 +50,48 @@ def _normalize_path(path: str) -> tuple[Any, str]:
     value = validate_dispatch_path(path)
     path_module = get_path_module(value)
     return path_module, path_module.normcase(path_module.normpath(value))
+
+
+def _is_metadata_file(path: str) -> bool:
+    """대상 경로가 메타데이터 파일인지 확인한다."""
+    path_module, normalized_path = _normalize_path(path)
+    extension = path_module.splitext(normalized_path)[1].casefold()
+    return extension in METADATA_FILE_EXTENSIONS
+
+
+def _is_metadata_remove_file(item: dict[str, Any], path: str) -> bool:
+    """메타데이터 파일의 REMOVE_FILE 이벤트인지 확인한다."""
+    scan_mode = str(item.get('scan_mode') or 'ADD').upper()
+    return scan_mode == 'REMOVE_FILE' and _is_metadata_file(path)
+
+
+def _requires_forced_metadata_refresh(item: dict[str, Any], path: str) -> bool:
+    """메타데이터 파일 ADD 또는 REFRESH 이벤트의 강제 갱신 여부를 반환한다."""
+    scan_mode = str(item.get('scan_mode') or 'ADD').upper()
+    return (
+        scan_mode in METADATA_REFRESH_SCAN_MODES
+        and _is_metadata_file(path)
+    )
+
+
+def _make_skipped_log(
+    destination: dict[str, Any], item: dict[str, Any],
+    raw: dict[str, Any], started_at: float,
+) -> dict[str, Any]:
+    """Plex 스캔을 생략한 이벤트의 성공 이력을 구성한다."""
+    log_data = make_request_log(
+        destination, item, raw, 'POST', '',
+    )
+    log_data.update({
+        'status': 'SUCCESS',
+        'response_data': (
+            '메타데이터 파일 REMOVE_FILE 이벤트이므로 '
+            'Plex 스캔을 생략했습니다.'
+        ),
+        'error_message': '',
+        'elapsed_ms': int((time.monotonic() - started_at) * 1000),
+    })
+    return log_data
 
 
 def _extract_sections(response_data: Any) -> list[dict[str, Any]]:
@@ -165,12 +209,13 @@ class PlexDispatcher(BaseDispatcher):
 
     def _build_refresh_request(
         self, base_url: str, section: dict[str, Any], scan_path: str,
+        force: bool,
     ) -> tuple[str, dict[str, Any]]:
         """Plex 라이브러리 스캔 요청을 구성한다."""
         request_url = join_url(
             base_url, f"/library/sections/{section['section_id']}/refresh",
         )
-        return request_url, {'path': scan_path}
+        return request_url, {'path': scan_path, 'force': int(force)}
 
     def execute(
         self, destination: dict[str, Any], item: dict[str, Any],
@@ -187,6 +232,10 @@ class PlexDispatcher(BaseDispatcher):
                 raise ValueError(context['path_error'])
             local_path = str(context.get('local_path') or '')
             PlexConfig().normalize_operation(destination.get('operation'))
+            if _is_metadata_remove_file(item, local_path):
+                return _make_skipped_log(
+                    destination, item, raw, started_at,
+                )
             is_batch = item.get('_dispatch_is_batch') is True
             is_folder = None
             if not is_batch:
@@ -203,6 +252,11 @@ class PlexDispatcher(BaseDispatcher):
                         local_path,
                     )
             scan_path = _get_scan_path(local_path, is_batch, is_folder)
+            force_refresh = (
+                item.get('_dispatch_force') is True
+                if is_batch
+                else _requires_forced_metadata_refresh(item, local_path)
+            )
 
             base_url, timeout, headers = self._connection(destination)
             base_headers = dict(headers)
@@ -228,13 +282,13 @@ class PlexDispatcher(BaseDispatcher):
             )
             method = 'POST'
             request_url, params = self._build_refresh_request(
-                base_url, section, scan_path,
+                base_url, section, scan_path, force_refresh,
             )
             scan_request = prepare_step_request(
                 destination, 'refresh', item, raw,
                 headers=base_headers, params=params,
                 timeout=timeout, verify_ssl=verify_ssl,
-                protected_params=('path',),
+                protected_params=('path', 'force'),
             )
             headers = scan_request['headers']
             if not get_header_value(headers, 'x-plex-token'):
@@ -291,8 +345,51 @@ class PlexDispatcher(BaseDispatcher):
                 default_timeout=default_timeout,
             )]
 
+        batch_events = list(events)
+        actionable_events = []
+        force_refresh = False
+        for event in events:
+            event_item = event.get('item_data') or {}
+            event_raw = event.get('raw_data') or {}
+            event_context = get_event_context(
+                destination, event_item, event_raw,
+            )
+            event_path = str(event_context.get('local_path') or '')
+            if (
+                not event_context.get('path_error')
+                and event_path
+                and _is_metadata_remove_file(event_item, event_path)
+            ):
+                continue
+            actionable_events.append(event)
+            if (
+                not event_context.get('path_error')
+                and event_path
+                and _requires_forced_metadata_refresh(event_item, event_path)
+            ):
+                force_refresh = True
+
+        if not actionable_events:
+            started_at = time.monotonic()
+            return [
+                _make_skipped_log(
+                    destination,
+                    event.get('item_data') or {},
+                    event.get('raw_data') or {},
+                    started_at,
+                )
+                for event in events
+            ]
+
+        last_event = dict(actionable_events[-1])
+        last_item = dict(last_event.get('item_data') or {})
+        last_item['_dispatch_force'] = force_refresh
+        batch_events[-1] = {
+            **last_event,
+            'item_data': last_item,
+        }
         return self._execute_parent_folder_batch(
-            destination, events, default_timeout,
+            destination, batch_events, default_timeout,
         )
 
     def preview(
@@ -304,6 +401,7 @@ class PlexDispatcher(BaseDispatcher):
             raise ValueError(context['path_error'])
         local_path = str(context.get('local_path') or '')
         is_batch = item.get('_dispatch_is_batch') is True
+        is_metadata_remove = _is_metadata_remove_file(item, local_path)
         is_folder = None
         if not is_batch:
             raw_data = raw if isinstance(raw, dict) else {}
@@ -323,13 +421,14 @@ class PlexDispatcher(BaseDispatcher):
         )
         scan_url, scan_params = self._build_refresh_request(
             base_url, {'section_id': '{section_id}'}, scan_path,
+            _requires_forced_metadata_refresh(item, local_path),
         )
         scan_request = prepare_step_request(
             destination, 'refresh', item, raw,
             headers=headers, params=scan_params,
             timeout=timeout,
             verify_ssl=bool(destination.get('verify_ssl', True)),
-            protected_params=('path',),
+            protected_params=('path', 'force'),
         )
         if (
             not get_header_value(lookup_request['headers'], 'x-plex-token')
@@ -360,6 +459,13 @@ class PlexDispatcher(BaseDispatcher):
                 'url': scan_url,
                 'headers': scan_headers,
                 'params': scan_request['params'],
+                **({
+                    'skipped': True,
+                    'reason': (
+                        '메타데이터 파일 REMOVE_FILE 이벤트이므로 '
+                        'Plex 스캔을 생략합니다.'
+                    ),
+                } if is_metadata_remove else {}),
             },
         }
 
