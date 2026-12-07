@@ -13,8 +13,8 @@ DispatchDestinations.register('bookoasis', {
     );
   },
   updateFields: function() {
-    $('.destination-type-settings').hide();
-    $('#destination_service_bookoasis_fields').show();
+    $('.destination-type-settings').removeClass('is-visible');
+    $('#destination_service_bookoasis_fields').addClass('is-visible');
   },
   collect: function() {
     return {

@@ -46,13 +46,19 @@ function collect_request_settings() {
   };
 }
 
+function move_template_fields(sourceSelector, targetSelector) {
+  var source = $(sourceSelector);
+  $(targetSelector).append(source.children().detach());
+  source.remove();
+}
+
 // -----------------------------------------------------------------------------
 // 공통 확인 모달
 // -----------------------------------------------------------------------------
 function open_action_confirm(title, message, target, note, callback) {
   var body = '<p class="mb-2">' + escapeHtml(message) + '</p>';
   if (target) {
-    body += '<div class="font-weight-bold text-break" style="white-space:pre-wrap;">' +
+    body += '<div class="font-weight-bold text-break dispatch-confirm-target">' +
       escapeHtml(target) + '</div>';
   }
   if (note) {
@@ -181,13 +187,8 @@ $(document).ready(function(){
     });
 
   // 프로필 설정과 실행 동작별 정책을 각각 실제 편집 모달로 이동한다.
-  var profileFields = $('#profileModalSource').children().detach();
-  $('#profileEditorFields').append(profileFields);
-  $('#profileModalSource').remove();
-
-  var destinationFields = $('#destinationEditorSource').children().detach();
-  $('#destinationEditorFields').append(destinationFields);
-  $('#destinationEditorSource').remove();
+  move_template_fields('#profileModalSource', '#profileEditorFields');
+  move_template_fields('#destinationEditorSource', '#destinationEditorFields');
 
 
   load_destinations();

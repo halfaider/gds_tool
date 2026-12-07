@@ -1,138 +1,37 @@
 {% extends "base.html" %}
+{% block head %}
+{{ super() }}
+<link rel="stylesheet" href="{{ url_for('.static', filename='dispatch/dispatch.css') }}">
+{% endblock %}
+
 {% block content %}
 
-<style>
-  .log-total-info {
-    font-size: inherit !important;
-  }
+{% macro dispatch_log_pagination_controls() %}
+<button type="button" class="btn btn-sm btn-primary log-prev-btn">이전</button>
+<div class="input-group input-group-sm mx-2 dispatch-page-input-group">
+  <input type="number" class="form-control log-page-input" min="1" max="1" value="1" aria-label="현재 페이지">
+  <div class="input-group-append">
+    <span class="input-group-text log-total-pages">/ 1</span>
+    <button type="button" class="btn btn-outline-secondary log-page-go-btn">이동</button>
+  </div>
+</div>
+<button type="button" class="btn btn-sm btn-primary log-next-btn">다음</button>
+{% endmacro %}
 
-  .log-status-group {
-    display: inline-flex;
-    align-items: center;
-    overflow: hidden;
-    vertical-align: middle;
-    border: 1px solid rgba(255, 255, 255, 0.3);
-    border-radius: 999px;
-    white-space: nowrap;
-  }
+<nav>
+  {{ macros.m_tab_head_start() }}
+    {{ macros.m_tab_head('profiles', '서버 프로필', false) }}
+    {{ macros.m_tab_head('groups', '배포 그룹 관리', false) }}
+    {{ macros.m_tab_head('history', '배포 실행 이력', true) }}
+  {{ macros.m_tab_head_end() }}
+</nav>
 
-  .log-status-item {
-    padding: 0.2rem 0.45rem;
-    font-size: 0.75rem;
-    font-weight: 600;
-    line-height: 1.25;
-    border-right: 1px solid rgba(255, 255, 255, 0.25);
-  }
-
-  .log-status-item:last-child {
-    border-right: 0;
-  }
-
-  .log-status-success { color: #28a745; }
-  .log-status-failed { color: #dc3545; }
-  .log-status-running { color: #17a2b8; }
-  .log-status-warning { color: #ffc107; }
-  .log-status-muted { color: #adb5bd; }
-  .log-status-pending { color: #ced4da; }
-
-  .execution-plan-flow {
-    display: inline-flex;
-    align-items: center;
-    flex-wrap: wrap;
-    column-gap: 0.4rem;
-    row-gap: 0.35rem;
-  }
-
-  .execution-plan-order {
-    display: inline-flex;
-    align-items: center;
-    overflow: hidden;
-    vertical-align: middle;
-    border: 1px solid rgba(255, 255, 255, 0.3);
-    border-radius: 999px;
-    white-space: nowrap;
-  }
-
-  .execution-plan-item {
-    padding: 0.2rem 0.45rem;
-    font-size: 0.75rem;
-    font-weight: 600;
-    line-height: 1.25;
-  }
-
-  .execution-plan-item + .execution-plan-item {
-    border-left: 1px solid rgba(255, 255, 255, 0.25);
-  }
-
-  .condition-count-badge {
-    display: inline-block;
-    padding: 0.2rem 0.45rem;
-    border: 1px solid rgba(255, 255, 255, 0.3);
-    border-radius: 999px;
-    font-size: 0.75rem;
-    line-height: 1.25;
-    white-space: nowrap;
-  }
-
-  .condition-count-badge + .condition-count-badge {
-    margin-left: 0.2rem;
-  }
-
-  .condition-count-badge strong {
-    margin-left: 0.15rem;
-  }
-
-  .event-detail-group {
-    background-color: transparent;
-    border: 0;
-  }
-
-
-
-  .event-detail-group > .card-header,
-  .event-detail-group > .card-body {
-    background-color: transparent;
-  }
-
-  .event-detail-group > .card-header {
-    padding-left: 0 !important;
-    padding-right: 0 !important;
-    border-bottom: 0;
-  }
-
-  .event-detail-group > .card-body {
-    padding: 0 !important;
-  }
-
-  .event-detail-actions {
-    margin-left: 1.25rem;
-  }
-
-  .event-detail-group .event-detail-table {
-    border-left: 0;
-    border-right: 0;
-  }
-
-  .event-detail-group .event-detail-table,
-  .event-detail-group .event-detail-table th,
-  .event-detail-group .event-detail-table td {
-    color: inherit;
-    background-color: transparent !important;
-    border-color: rgba(255, 255, 255, 0.2);
-    border-left: 0 !important;
-    border-right: 0 !important;
-  }
-
-  .event-detail-group .event-detail-body {
-    background-color: transparent !important;
-    color: inherit;
-  }
-</style>
-
+<div class="tab-content" id="nav-tabContent">
+{{ macros.m_tab_content_start('profiles', false) }}
 <div class="d-flex justify-content-between align-items-center mb-2">
   <div>
     <h5 class="mb-1"><strong>서버 프로필</strong></h5>
-    <div class="text-muted">서버 연결 정보와 인증 설정을 한 번 등록해 여러 배포 그룹에서 공유합니다.</div>
+    <div class="text-muted">서버 연결 정보와 인증 설정을 등록해 여러 배포 그룹에서 공유합니다.</div>
   </div>
   <button id="add_profile_btn" class="btn btn-sm btn-primary">+ 프로필 추가</button>
 </div>
@@ -141,23 +40,23 @@
   <table class="table table-sm table-hover">
     <thead>
       <tr>
-        <th class="text-right" style="width:70px;">ID</th>
-        <th style="width:180px;">유형</th>
+        <th class="text-right dispatch-col-id">ID</th>
+        <th class="dispatch-col-type">유형</th>
         <th>프로필</th>
         <th>사용 동작</th>
-        <th class="text-right text-nowrap" style="width:180px;">작업</th>
+        <th class="text-right text-nowrap dispatch-col-actions">작업</th>
       </tr>
     </thead>
     <tbody id="server_profile_list_tbody"></tbody>
   </table>
 </div>
+{{ macros.m_tab_content_end() }}
 
-<hr class="my-4">
-
+{{ macros.m_tab_content_start('groups', false) }}
 <div class="d-flex justify-content-between align-items-center">
   <div>
     <h5 class="mb-1"><strong>배포 그룹 관리</strong></h5>
-    <div class="text-muted">조건에 맞는 그룹은 병렬 실행하며, 각 그룹은 설정된 실행 계획에 따라 동작을 실행합니다.</div>
+    <div class="text-muted">조건에 맞는 그룹은 병렬 실행하고 각 그룹은 설정된 실행 계획에 따라 동작을 실행합니다.</div>
   </div>
   <div>
     <button id="open_inject_btn" class="btn btn-sm btn-outline-info mr-1">수동 데이터 주입 테스트</button>
@@ -169,20 +68,20 @@
   <table class="table table-sm table-hover">
     <thead>
       <tr>
-        <th class="text-right" style="width:70px;">ID</th>
-        <th style="width:60px;">활성</th>
-        <th style="width:180px;">그룹</th>
+        <th class="text-right dispatch-col-id">ID</th>
+        <th class="dispatch-col-enabled">활성</th>
+        <th class="dispatch-col-group">그룹</th>
         <th>실행 계획</th>
-        <th style="width:150px;">조건</th>
-        <th class="text-right text-nowrap" style="width:180px;">작업</th>
+        <th class="dispatch-col-condition">조건</th>
+        <th class="text-right text-nowrap dispatch-col-actions">작업</th>
       </tr>
     </thead>
     <tbody id="destination_list_tbody"></tbody>
   </table>
 </div>
+{{ macros.m_tab_content_end() }}
 
-<hr class="my-4">
-
+{{ macros.m_tab_content_start('history', true) }}
 <div class="d-flex justify-content-between align-items-center mb-2">
   <div>
     <h5 class="mb-1"><strong>배포 실행 이력</strong></h5>
@@ -228,10 +127,7 @@
   <button type="button" id="log_reset_btn" class="btn btn-sm btn-outline-secondary ml-1">리셋</button>
 </form>
 
-<div class="d-flex justify-content-between align-items-center mb-2">
-  <div>
-    <small class="text-muted log-total-info"></small>
-  </div>
+<div class="d-flex justify-content-end align-items-center mb-2">
   <div class="d-flex align-items-center">
     <small id="dispatch_log_live_status" class="text-muted mr-2" aria-live="polite"></small>
     <div class="d-flex align-items-center mr-2">
@@ -239,30 +135,23 @@
     </div>
     <button type="button" id="dispatch_log_collapse_all_btn" class="btn btn-sm btn-outline-secondary mr-2">상세 접기</button>
     <button type="button" id="dispatch_log_bulk_retry_btn" class="btn btn-sm btn-outline-warning mr-2" disabled>선택 재실행</button>
-    <button type="button" class="btn btn-sm btn-primary log-prev-btn">이전</button>
-    <div class="input-group input-group-sm mx-2" style="width:140px;">
-      <input type="number" class="form-control log-page-input" min="1" max="1" value="1" aria-label="현재 페이지">
-      <div class="input-group-append">
-        <span class="input-group-text log-total-pages">/ 1</span>
-        <button type="button" class="btn btn-outline-secondary log-page-go-btn">이동</button>
-      </div>
-    </div>
-    <button type="button" class="btn btn-sm btn-primary log-next-btn">다음</button>
+    {{ dispatch_log_pagination_controls() }}
   </div>
 </div>
 
-<div class="mb-2">
+<div class="d-flex justify-content-between align-items-center mb-2">
   <strong id="dispatch_log_selected_count" class="small">0개 선택</strong>
+  <small id="dispatch_log_total_events" class="text-muted">총 0개</small>
 </div>
 
 <div class="table-responsive">
-  <table class="table table-sm table-hover" style="width:100%; table-layout:auto;">
+  <table class="table table-sm table-hover dispatch-log-table">
     <thead>
       <tr>
-        <th class="text-center" style="width:36px;">
+        <th class="text-center dispatch-col-select">
           <input type="checkbox" id="dispatch_log_select_page" aria-label="현재 페이지 전체 선택" title="현재 페이지 전체 선택">
         </th>
-        <th class="text-right text-nowrap">이벤트 ID</th>
+        <th class="text-right text-nowrap">ID</th>
         <th class="text-center text-nowrap">시각</th>
         <th class="text-nowrap">분류</th>
         <th class="text-nowrap">모드</th>
@@ -275,19 +164,12 @@
   </table>
 </div>
 
-<div class="d-flex justify-content-between align-items-center mt-2">
-  <small class="text-muted log-total-info"></small>
+<div class="d-flex justify-content-end align-items-center mt-2">
   <div class="d-flex align-items-center">
-    <button type="button" class="btn btn-sm btn-primary log-prev-btn">이전</button>
-    <div class="input-group input-group-sm mx-2" style="width:140px;">
-      <input type="number" class="form-control log-page-input" min="1" max="1" value="1" aria-label="현재 페이지">
-      <div class="input-group-append">
-        <span class="input-group-text log-total-pages">/ 1</span>
-        <button type="button" class="btn btn-outline-secondary log-page-go-btn">이동</button>
-      </div>
-    </div>
-    <button type="button" class="btn btn-sm btn-primary log-next-btn">다음</button>
+    {{ dispatch_log_pagination_controls() }}
   </div>
+</div>
+{{ macros.m_tab_content_end() }}
 </div>
 
 <!-- 배포 그룹 편집 모달 -->
@@ -319,7 +201,7 @@
           <label class="mb-0"><strong>그룹 실행 조건</strong></label>
           <div class="d-flex align-items-center">
             <label for="gr_group_logic" class="mb-0 mr-2 small">그룹 조합</label>
-            <select id="gr_group_logic" class="form-control form-control-sm mr-2" style="width:auto;">
+            <select id="gr_group_logic" class="form-control form-control-sm mr-2 dispatch-auto-width">
               <option value="OR">OR (하나라도 일치)</option>
               <option value="AND">AND (모두 일치)</option>
             </select>
@@ -337,7 +219,7 @@
         </div>
         <div id="execution_plan_container"></div>
         <div class="form-text text-muted">실행 계획은 순서가 낮은 동작부터 진행합니다. 같은 순서의 동작은 병렬 실행하며, 모두 완료된 후 다음 순서로 진행합니다.</div>
-        <div id="destinationEditor" class="rounded p-3 mt-3" style="display:none;">
+        <div id="destinationEditor" class="rounded p-3 mt-3 dispatch-editor">
           <hr class="mt-0">
           <div class="d-flex justify-content-between align-items-center">
             <h6 id="destinationEditorTitle" class="mb-0">실행 동작 추가</h6>
@@ -375,7 +257,7 @@
 </div>
 
 <!-- 서버 프로필 편집 필드 원본 -->
-<div id="profileModalSource" style="display:none;">
+<div id="profileModalSource" class="dispatch-template-source">
   <input type="hidden" id="profile_id" value="">
   <div class="form-row">
     <div class="form-group col-md-4">
@@ -392,7 +274,7 @@
     <input type="text" id="profile_description" class="form-control form-control-sm" placeholder="선택 사항">
   </div>
 
-  <div class="form-row destination-type-settings" id="destination_service_bookoasis_fields" data-destination-ui-type="bookoasis" style="display:none;">
+  <div class="form-row destination-type-settings" id="destination_service_bookoasis_fields" data-destination-ui-type="bookoasis">
     <div class="form-group col-md-12">
       <label><strong>라이브러리 ID / 경로 매핑 (JSON)</strong></label>
       <textarea id="destination_service_bookoasis_library_mappings" class="form-control form-control-sm" rows="4" spellcheck="false" placeholder='{"libraries":[{"id":1,"physical_path":"/data/novel"}]}'></textarea>
@@ -466,7 +348,7 @@
 </div>
 
 <!-- 그룹의 실행 계획에 추가할 동작 편집 필드 -->
-<div id="destinationEditorSource" style="display:none;">
+<div id="destinationEditorSource" class="dispatch-template-source">
   <input type="hidden" id="destination_id" value="">
   <input type="hidden" id="destination_group_id" value="">
   <div class="form-row">
@@ -609,7 +491,7 @@
           <input type="checkbox" class="custom-control-input" id="inj_save_item" checked>
           <label class="custom-control-label" for="inj_save_item">실제 주입 시 <code>fp_item</code> DB에도 테스트 레코드 저장</label>
         </div>
-        <pre id="inject_result_box" class="bg-light border p-2 small" style="max-height:260px; overflow:auto; display:none;"></pre>
+        <pre id="inject_result_box" class="bg-light border p-2 small dispatch-inject-result"></pre>
       </div>
       <div class="modal-footer">
         <button type="button" id="run_dry_inject_btn" class="btn btn-sm btn-outline-primary">시뮬레이션</button>
@@ -620,14 +502,18 @@
   </div>
 </div>
 
-<script src="{{ url_for('.static', filename='dispatch/common.js') }}"></script>
-<script src="{{ url_for('.static', filename='dispatch/groups.js') }}"></script>
-<script src="{{ url_for('.static', filename='dispatch/destination_registry.js') }}"></script>
-<script src="{{ url_for('.static', filename='dispatch/destinations/bookoasis.js') }}"></script>
-<script src="{{ url_for('.static', filename='dispatch/profiles.js') }}"></script>
-<script src="{{ url_for('.static', filename='dispatch/destination.js') }}"></script>
-<script src="{{ url_for('.static', filename='dispatch/testing.js') }}"></script>
-<script src="{{ url_for('.static', filename='dispatch/history.js') }}"></script>
+{% for script in [
+  'dispatch/common.js',
+  'dispatch/groups.js',
+  'dispatch/destination_registry.js',
+  'dispatch/destinations/bookoasis.js',
+  'dispatch/profiles.js',
+  'dispatch/destination.js',
+  'dispatch/testing.js',
+  'dispatch/history.js'
+] %}
+<script src="{{ url_for('.static', filename=script) }}"></script>
+{% endfor %}
 
 <div class="pb-5" aria-hidden="true"></div>
 

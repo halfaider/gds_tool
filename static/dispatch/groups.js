@@ -2,16 +2,18 @@
 // 배포 그룹 및 실행 계획 렌더링
 // -----------------------------------------------------------------------------
 function get_server_type_label(serverType) {
-  var option = preset_options_cache.find(function(item) {
-    return item.server_type === serverType;
-  });
+  var option = get_server_type_option(serverType);
   return option ? option.label : serverType;
 }
 
-function get_destination_operation_label(serverType, operationValue) {
-  var option = preset_options_cache.find(function(item) {
+function get_server_type_option(serverType) {
+  return preset_options_cache.find(function(item) {
     return item.server_type === serverType;
   });
+}
+
+function get_destination_operation_label(serverType, operationValue) {
+  var option = get_server_type_option(serverType);
   if (!option || !Array.isArray(option.operations) || !option.operations.length) {
     return '';
   }
@@ -151,7 +153,7 @@ function add_condition_group(groupData, containerSelector) {
   var header = $('<div class="d-flex justify-content-between align-items-center mb-2"></div>');
   var title = $('<div class="d-flex align-items-center"></div>');
   title.append('<strong class="small mr-2">조건 그룹</strong>');
-  title.append($('<select class="form-control form-control-sm cond-group-logic" style="width:auto;"><option value="AND">AND (모두 일치)</option><option value="OR">OR (하나라도 일치)</option></select>').val(groupLogic));
+  title.append($('<select class="form-control form-control-sm cond-group-logic dispatch-auto-width"><option value="AND">AND (모두 일치)</option><option value="OR">OR (하나라도 일치)</option></select>').val(groupLogic));
   header.append(title);
   var actions = $('<div></div>');
   actions.append('<button type="button" class="btn btn-sm btn-outline-primary mr-1 cond-group-add-btn">+ 조건 추가</button>');
@@ -200,9 +202,9 @@ function render_execution_plan(groupItem) {
     html = '<div class="text-muted small py-3">등록된 실행 동작이 없습니다.</div>';
   } else {
     html = '<div class="table-responsive"><table class="table table-sm mb-0"><thead><tr>' +
-      '<th style="width:90px;">순서</th><th style="width:130px;">유형</th>' +
-      '<th style="width:150px;">동작</th><th>이름</th>' +
-      '<th class="text-right" style="width:180px;">작업</th></tr></thead><tbody>';
+      '<th class="dispatch-plan-order">순서</th><th class="dispatch-plan-type">유형</th>' +
+      '<th class="dispatch-plan-operation">동작</th><th>이름</th>' +
+      '<th class="text-right dispatch-plan-actions">작업</th></tr></thead><tbody>';
     destinations.forEach(function(destination) {
       var destinationId = destination._draft_id || destination.id;
       var order = Number(destination.sort_order == null ? 0 : destination.sort_order);
@@ -214,8 +216,8 @@ function render_execution_plan(groupItem) {
         destination.server_type, destination.operation,
       );
       html += '<tr><td><input type="number" min="0" max="1000000" step="1" ' +
-        'class="form-control form-control-sm destination-order-input" ' +
-        'style="width:72px;display:inline-block;" data-id="' + destinationId + '" value="' + order + '"></td>';
+        'class="form-control form-control-sm destination-order-input dispatch-order-input" ' +
+        'data-id="' + destinationId + '" value="' + order + '"></td>';
       html += '<td>' + typeLabel + profileLabel + '</td>';
       html += '<td>' + escapeHtml(operationLabel || '-') + '</td>';
       html += '<td>' + escapeHtml(destination.name) +

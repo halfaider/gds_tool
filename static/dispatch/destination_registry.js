@@ -5,7 +5,7 @@
     load: function() {},
     applyPreset: function() {},
     updateFields: function() {
-      $('.destination-type-settings').hide();
+      $('.destination-type-settings').removeClass('is-visible');
     },
     collect: function() {
       return {options: {}};

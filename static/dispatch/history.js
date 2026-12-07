@@ -116,7 +116,7 @@ function load_logs(page, options) {
           render_log_table();
         }
         update_dispatch_event_selection_ui();
-        $('.log-total-info').text('총 ' + total + '개 이벤트');
+        $('#dispatch_log_total_events').text('총 ' + total + '개');
         $('.log-page-input')
           .val(current_log_page)
           .attr('min', 1)
@@ -492,7 +492,7 @@ function render_log_row(item) {
   html += '<td class="text-nowrap">' + escapeHtml(item.mode || '-') + '</td>';
   html += '<td class="text-nowrap">' + escapeHtml(item.scan_mode || 'ADD') + '</td>';
   html += '<td class="text-nowrap">' + render_log_summary(item) + '</td>';
-  html += '<td class="text-break" style="min-width:240px;" title="' + escapeHtml(item.gds_path || '') + '">' + escapeHtml(item.gds_path || '-') + '</td>';
+  html += '<td class="text-break dispatch-log-path" title="' + escapeHtml(item.gds_path || '') + '">' + escapeHtml(item.gds_path || '-') + '</td>';
   html += '<td class="text-right text-nowrap">';
   html += '<button type="button" class="btn btn-xs btn-outline-info mr-1 event-detail-btn" data-id="' + item.id + '">상세</button>';
   html += '<button type="button" class="btn btn-xs btn-outline-warning mr-1 event-retry-btn" data-id="' + item.id + '">재실행</button>';
@@ -610,6 +610,13 @@ function merge_live_dispatch_log_table() {
   }
 }
 
+function render_event_detail_payload(label, value) {
+  if (!value) return '';
+  return '<details class="small mt-1"><summary>' + label +
+    '</summary><pre class="border rounded event-detail-body p-2 mt-1 mb-1">' +
+    escapeHtml(value) + '</pre></details>';
+}
+
 function render_event_detail(eventData) {
   var html = '';
   var groups = eventData.groups || [];
@@ -643,7 +650,7 @@ function render_event_detail(eventData) {
       html += '<div class="text-muted small">실행 동작 기록이 없습니다.</div>';
     } else {
       html += '<div class="table-responsive event-detail-actions"><table class="table table-sm table-bordered mb-0 event-detail-table">';
-      html += '<thead><tr><th>실행 동작</th><th style="width:130px;">유형</th><th style="width:130px;">상태</th><th style="width:90px;" class="text-right">작업</th></tr></thead><tbody>';
+      html += '<thead><tr><th>실행 동작</th><th class="dispatch-detail-type">유형</th><th class="dispatch-detail-status">상태</th><th class="dispatch-detail-actions text-right">작업</th></tr></thead><tbody>';
       actions.forEach(function(action, actionIndex) {
         html += '<tr class="event-detail-action-row" data-action-index="' + actionIndex + '">';
         html += '<td>' + escapeHtml(action.destination_name || ('배포 #' + action.destination_id)) + '</td>';
@@ -678,10 +685,10 @@ function render_event_detail(eventData) {
             html += '<div class="small text-break"><strong>요청:</strong> ' + escapeHtml([detail.request_method, detail.request_url].filter(Boolean).join(' ')) + '</div>';
           }
           if (detail.request_body) {
-            html += '<details class="small mt-1"><summary>요청 본문</summary><pre class="border rounded event-detail-body p-2 mt-1 mb-1" style="white-space:pre-wrap;overflow-wrap:anywhere;">' + escapeHtml(detail.request_body) + '</pre></details>';
+            html += render_event_detail_payload('요청 본문', detail.request_body);
           }
           if (detail.response_data) {
-            html += '<details class="small mt-1"><summary>응답 본문</summary><pre class="border rounded event-detail-body p-2 mt-1 mb-1" style="white-space:pre-wrap;overflow-wrap:anywhere;">' + escapeHtml(detail.response_data) + '</pre></details>';
+            html += render_event_detail_payload('응답 본문', detail.response_data);
           }
           if (detail.error_message) {
             html += '<div class="small text-danger mt-1"><strong>오류:</strong> ' + escapeHtml(detail.error_message) + '</div>';
