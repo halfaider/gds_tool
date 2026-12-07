@@ -1,4 +1,3 @@
-import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -6,8 +5,6 @@ from urllib.parse import urljoin
 from typing import Any
 
 from sqlalchemy.engine import make_url
-
-from support import SupportDiscord
 
 from .setup import *
 from .model import ModelFPItem
@@ -151,37 +148,10 @@ class ModuleFP(PluginModuleBase):
             return self.do_broadcast(req.args.get('gds_path'), req.args.get('scan_mode', 'ADD'))
     
     def do_broadcast(self, gds_path, scan_mode):
-        try:
-            ret = {'ret':'success'}
-            gds_path = gds_path.rstrip('/')
-            tmps = gds_path.split('/')
-            if len(tmps) < 7:
-                ret['ret'] = 'error'
-                ret['msg'] = '범위가 너무 큽니다.'
-            elif tmps[-1] in ['0Z', '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하']:
-                    ret['ret'] = 'warning'
-                    ret['msg'] = '컨텐츠 폴더 혹은 파일을 지정하세요.'
-            elif gds_path.startswith('/ROOT/GDRIVE') == False:
-                ret['ret'] = 'error'
-                ret['msg'] = '/ROOT/GDRIVE 로 시작해야 합니다.'
-            else:
-                bot = {
-                    't1': 'gds_tool',
-                    't2': 'fp',
-                    't3': 'user',
-                    'data': {
-                        'gds_path': gds_path,
-                        'scan_mode': scan_mode,
-                    }
-                }
-                SupportDiscord.send_discord_bot_message(json.dumps(bot), "https://discord.com/api/webhooks/1250002567623344171/oeDaF6COyoVzqdw0BZk3qgT4hsKtmpqjdQJTTVRS-fCq0gBM7-J7rr52fXnziiAhkWT1")
-                ret['msg'] = '전송하였습니다.'
-            return jsonify(ret)
-        except Exception as e:
-            P.logger.exception('FP 모듈 명령 처리 오류')
-            ret['ret'] = 'error'
-            ret['msg'] = str(e)
-        return jsonify(ret)
+        return jsonify({
+            'ret': 'warning',
+            'msg': '방송하기는 디스코드 구드공-방송 채널을 이용해 주세요.',
+        })
 
     def migration(self) -> None:
         """FP DB를 v7으로 마이그레이션하고 실제 스키마를 검증한다."""
