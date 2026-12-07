@@ -29,6 +29,7 @@ __all__ = [
     'request_json',
     'join_url',
     'get_header_value',
+    'is_sensitive_key',
 ]
 SENSITIVE_HEADER_KEYS = {
     'authorization', 'proxy-authorization', 'www-authenticate',
@@ -73,7 +74,7 @@ def join_url(base_url: str, path: str) -> str:
     ))
 
 
-def _is_sensitive_key(key: Any) -> bool:
+def is_sensitive_key(key: Any) -> bool:
     """키 이름을 기준으로 인증 비밀정보 포함 여부를 판별한다."""
     raw_key = str(key or '').strip()
     normalized = re.sub(r'([a-z0-9])([A-Z])', r'\1-\2', raw_key)
@@ -96,7 +97,7 @@ def restore_sanitized_server_config(
         for key, value in sanitized.items():
             if isinstance(key, str) and key.endswith('_configured'):
                 sensitive_key = key[:-len('_configured')]
-                if _is_sensitive_key(sensitive_key):
+                if is_sensitive_key(sensitive_key):
                     configured_fields[sensitive_key] = value is True
                     continue
 
@@ -167,7 +168,7 @@ def _mask_json_value(value: Any) -> Any:
     """JSON 값의 중첩 구조를 순회하며 민감한 값을 마스킹한다."""
     if isinstance(value, dict):
         return {
-            key: ('********' if _is_sensitive_key(key) else _mask_json_value(item))
+            key: ('********' if is_sensitive_key(key) else _mask_json_value(item))
             for key, item in value.items()
         }
     if isinstance(value, list):
@@ -183,7 +184,7 @@ def mask_sensitive_headers(headers_dict: dict[str, Any]) -> str:
         return '{}'
     masked = {
         str(key): (
-            '********' if _is_sensitive_key(key)
+            '********' if is_sensitive_key(key)
             else _mask_unstructured_text(value) if isinstance(value, str)
             else value
         )
@@ -197,7 +198,7 @@ def mask_sensitive_url(url: str | None) -> str:
     try:
         parts = urlsplit(str(url or ''))
         query = [
-            (key, '********' if _is_sensitive_key(key) else value)
+            (key, '********' if is_sensitive_key(key) else value)
             for key, value in parse_qsl(parts.query, keep_blank_values=True)
         ]
         path = re.sub(
@@ -247,7 +248,7 @@ def restore_sensitive_url(masked_url: str | None, original_url: str | None) -> s
         )
         original_values: dict[str, list[str]] = {}
         for key, item in original_query:
-            if _is_sensitive_key(key):
+            if is_sensitive_key(key):
                 original_values.setdefault(key.lower(), []).append(item)
 
         occurrence_counts: dict[str, int] = {}
@@ -259,7 +260,7 @@ def restore_sensitive_url(masked_url: str | None, original_url: str | None) -> s
             occurrence_counts[normalized_key] = occurrence + 1
             saved_values = original_values.get(normalized_key, [])
             if (
-                _is_sensitive_key(key)
+                is_sensitive_key(key)
                 and item == '********'
                 and occurrence < len(saved_values)
             ):
@@ -344,7 +345,7 @@ def _find_sensitive_template_values(
     for pattern in _TEMPLATE_ASSIGNMENT_PATTERNS:
         for match in pattern.finditer(template):
             key = match.group('key')
-            if not _is_sensitive_key(key):
+            if not is_sensitive_key(key):
                 continue
             start, end = match.span('value')
             if start == end or (start, end) in occupied_spans:

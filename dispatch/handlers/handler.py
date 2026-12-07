@@ -15,7 +15,7 @@ from .testing import DispatchTestingHandlerMixin
 from ..config.presets import get_destination_presets
 from ..destinations.config import get_destination_ui_options
 from ..transport.http import (
-    _is_sensitive_key,
+    is_sensitive_key,
     mask_sensitive_template,
     mask_sensitive_url,
 )
@@ -58,7 +58,7 @@ class FPDispatchHandler(
         if isinstance(value, dict):
             result = {}
             for key, item in value.items():
-                if _is_sensitive_key(key):
+                if is_sensitive_key(key):
                     result[f'{key}_configured'] = bool(item)
                 else:
                     result[key] = FPDispatchHandler._sanitize_server_config(item)

@@ -13,7 +13,7 @@ from ...setup import F, P, db
 from ..persistence.transaction import begin_write_transaction
 from ..core.events import notify_dispatch_log_updated
 from ..core.ingress import find_matching_dispatch_groups
-from ..core.queue import _enqueue_dispatch_group, _record_dispatch_failure
+from ..core.queue import enqueue_dispatch_group, record_dispatch_failure
 from ..domain.plan import filter_destinations_from_order
 from .payload import parse_json_object
 
@@ -114,7 +114,7 @@ def _retry_dispatch_event(event_id: int) -> dict[str, Any]:
                 )
                 try:
                     with db.session.begin_nested():
-                        persisted = _enqueue_dispatch_group(
+                        persisted = enqueue_dispatch_group(
                             group_id,
                             event_id,
                             item_data,
@@ -160,7 +160,7 @@ def _retry_dispatch_event(event_id: int) -> dict[str, Any]:
 
         for destinations, error_message in failed_entries:
             for destination in destinations:
-                _record_dispatch_failure(
+                record_dispatch_failure(
                     item_data, raw_data, destination, error_message,
                 )
 
@@ -368,7 +368,7 @@ class DispatchRetryHandlerMixin:
                 retry_destinations = filter_destinations_from_order(
                     group_destinations, destination_id,
                 )
-                persisted = _enqueue_dispatch_group(
+                persisted = enqueue_dispatch_group(
                     group_id,
                     event_id,
                     item_data,
@@ -560,7 +560,7 @@ class DispatchRetryHandlerMixin:
                 retry_destinations = filter_destinations_from_order(
                     group_destinations, int(destination_id),
                 )
-                persisted = _enqueue_dispatch_group(
+                persisted = enqueue_dispatch_group(
                     group_id,
                     fp_item_id,
                     item_override,

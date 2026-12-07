@@ -39,7 +39,7 @@ def _serialize_dispatch_log(log_item: ModelFPDispatchLog) -> dict[str, Any]:
     return data
 
 
-def _build_dispatch_event_data(
+def build_dispatch_event_data(
     item: ModelFPItem, jobs: list[ModelFPDispatchJob],
     logs: list[ModelFPDispatchLog], groups_by_id: dict[int, ModelFPDispatchGroup],
     destinations_by_group: dict[int, list[ModelFPDestination]],

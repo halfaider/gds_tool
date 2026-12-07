@@ -138,7 +138,7 @@ class DispatchDeferred(Exception):
         self.reason = str(reason or stage)
 
 
-def _set_dispatch_job_progress(
+def set_dispatch_job_progress(
     job_id: int | None,
     worker_id: str | None,
     destination_id: int | None,
@@ -168,7 +168,7 @@ def _set_dispatch_job_progress(
     notify_dispatch_log_updated(fp_item_id)
 
 
-def _prepare_dispatch_buffer_plan_order_state(
+def prepare_dispatch_buffer_plan_order_state(
     jobs: list[dict[str, Any]],
     worker_id: str,
     order: int,
@@ -218,7 +218,7 @@ def _prepare_dispatch_buffer_plan_order_state(
     return state
 
 
-def _record_dispatch_failure(
+def record_dispatch_failure(
     item_dict: dict[str, Any],
     raw_data: dict[str, Any],
     destination_dict: dict[str, Any],
@@ -293,7 +293,7 @@ def _record_dispatch_failure(
         )
 
 
-def _enqueue_dispatch_group(
+def enqueue_dispatch_group(
     group_id: int,
     fp_item_id: int | None,
     item_dict: dict[str, Any],
@@ -592,7 +592,7 @@ def _enqueue_dispatch_group(
         error_message = f'DB 작업 대기열 등록 실패: {mask_sensitive_url(str(exc))}'
         if record_failure_logs:
             for step in failure_steps:
-                _record_dispatch_failure(item_dict, raw_snapshot, step, error_message)
+                record_dispatch_failure(item_dict, raw_snapshot, step, error_message)
             P.logger.exception(error_message)
         else:
             P.logger.debug(
@@ -603,7 +603,7 @@ def _enqueue_dispatch_group(
     error_message = 'DB 작업 대기열의 중복 키를 확인하지 못했습니다.'
     if record_failure_logs:
         for step in failure_steps:
-            _record_dispatch_failure(item_dict, raw_snapshot, step, error_message)
+            record_dispatch_failure(item_dict, raw_snapshot, step, error_message)
         P.logger.error(error_message)
     else:
         P.logger.debug(
@@ -708,7 +708,7 @@ def _claim_dispatch_job_row(
     }, True
 
 
-def _claim_dispatch_job(
+def claim_dispatch_job(
     worker_id: str,
     queue_policy: DispatchQueuePolicy | None = None,
 ) -> dict[str, Any] | None:
@@ -934,23 +934,39 @@ def _claim_dispatch_job(
         return job_data
 
 
-def _renew_dispatch_job_lease(job_id: int, worker_id: str) -> bool:
-    """작업 소유권을 확인하고 lease 만료 시각을 연장한다."""
+def _renew_dispatch_job_leases(
+    job_ids: list[int],
+    worker_id: str,
+) -> int:
+    """현재 작업자가 소유한 RUNNING 작업들의 lease를 한 번에 갱신한다."""
+    normalized_job_ids = sorted({int(job_id) for job_id in job_ids})
+    if not normalized_job_ids:
+        return 0
+
     now = datetime.now()
     with F.app.app_context():
-        updated = db.session.query(ModelFPDispatchJob).filter(
-            ModelFPDispatchJob.id == job_id,
-            ModelFPDispatchJob.status == 'RUNNING',
-            ModelFPDispatchJob.worker_id == worker_id,
-        ).update({
-            'lease_until': now + timedelta(seconds=_DISPATCH_LEASE_SECONDS),
-            'updated_time': now,
-        }, synchronize_session=False)
-        db.session.commit()
-        return updated == 1
+        try:
+            updated = db.session.query(ModelFPDispatchJob).filter(
+                ModelFPDispatchJob.id.in_(normalized_job_ids),
+                ModelFPDispatchJob.status == 'RUNNING',
+                ModelFPDispatchJob.worker_id == worker_id,
+            ).update({
+                'lease_until': now + timedelta(seconds=_DISPATCH_LEASE_SECONDS),
+                'updated_time': now,
+            }, synchronize_session=False)
+            db.session.commit()
+            return updated
+        except Exception:
+            db.session.rollback()
+            raise
 
 
-def _finish_dispatch_job(
+def _renew_dispatch_job_lease(job_id: int, worker_id: str) -> bool:
+    """작업 소유권을 확인하고 단일 작업의 lease 만료 시각을 연장한다."""
+    return _renew_dispatch_job_leases([job_id], worker_id) == 1
+
+
+def finish_dispatch_job(
     job: dict[str, Any],
     worker_id: str,
     error: Exception | str | None = None,
@@ -1026,7 +1042,7 @@ def _finish_dispatch_job(
         )
 
 
-def _defer_dispatch_job(
+def defer_dispatch_job(
     job: dict[str, Any],
     worker_id: str,
     deferred: DispatchDeferred,
@@ -1077,17 +1093,24 @@ def _defer_dispatch_job(
         )
 
 
-def _dispatch_job_heartbeat(
-    job_id: int,
+def dispatch_jobs_heartbeat(
+    job_ids: list[int],
     worker_id: str,
     stop_event: Event,
 ) -> None:
-    """작업 실행 중 주기적으로 lease를 갱신한다."""
+    """배치 작업 실행 중 소유 중인 lease를 단일 트랜잭션으로 주기 갱신한다."""
+    normalized_job_ids = sorted({int(job_id) for job_id in job_ids})
+    if not normalized_job_ids:
+        return
+
     while not stop_event.wait(_DISPATCH_HEARTBEAT_INTERVAL):
         try:
-            if not _renew_dispatch_job_lease(job_id, worker_id):
+            # 일부 작업은 이미 종료·보류됐을 수 있으므로 부분 갱신은 정상이다.
+            # 갱신된 작업이 없으면 현재 소유 중인 RUNNING 작업도 없는 상태다.
+            if not _renew_dispatch_job_leases(normalized_job_ids, worker_id):
                 return
         except Exception as exc:
             P.logger.warning(
-                'Lease renewal failed for job_id=%s: %s', job_id, exc,
+                'Lease renewal failed for job_ids=%s: %s',
+                normalized_job_ids, exc,
             )

@@ -13,8 +13,8 @@ from ..persistence.models import (
 from ...setup import F, P, db
 from .queue import (
     DispatchDeferred,
-    _prepare_dispatch_buffer_plan_order_state,
-    _set_dispatch_job_progress,
+    prepare_dispatch_buffer_plan_order_state,
+    set_dispatch_job_progress,
 )
 from ..policies.rate_limit import is_retryable_response
 from .buffer import get_buffer_deadline, get_buffer_settings
@@ -50,6 +50,71 @@ class DispatchBatchOutcomeError(RuntimeError):
         super().__init__(
             f'배치 실행 중 {len(self.errors)}개 이벤트 작업에서 오류가 발생했습니다.'
         )
+
+
+def _resolve_group_destinations(
+    group_id: int,
+    snapshot_ids: list[int] | None,
+) -> list[dict[str, Any]]:
+    """그룹의 Destination을 조회하고 접수 당시 스냅샷 설정을 복원한다."""
+    with F.app.app_context():
+        group_exists = db.session.query(ModelFPDispatchGroup.id).filter(
+            ModelFPDispatchGroup.id == int(group_id)
+        ).first() is not None
+        if not group_exists:
+            raise RuntimeError(
+                f'Destination 그룹을 찾을 수 없습니다. group_id={group_id}'
+            )
+
+        normalized_snapshot_ids = [
+            int(destination_id) for destination_id in (snapshot_ids or [])
+        ]
+        if normalized_snapshot_ids:
+            destination_rows = db.session.query(ModelFPDestination).filter(
+                ModelFPDestination.id.in_(normalized_snapshot_ids)
+            ).all()
+            destination_by_id = {
+                destination.id: destination for destination in destination_rows
+            }
+            missing_ids = [
+                destination_id
+                for destination_id in normalized_snapshot_ids
+                if destination_id not in destination_by_id
+            ]
+            if missing_ids:
+                raise RuntimeError(
+                    '접수 당시 실행 동작이 삭제되었습니다. '
+                    f'destination_ids={missing_ids}'
+                )
+            return [
+                resolve_destination_config(
+                    destination_by_id[destination_id].as_dict(),
+                    destination_by_id[destination_id].profile.as_dict(),
+                )
+                for destination_id in normalized_snapshot_ids
+            ]
+
+        return [
+            resolve_destination_config(
+                destination.as_dict(), destination.profile.as_dict(),
+            )
+            for destination in ModelFPDestination.get_by_group(group_id)
+            if destination.enabled
+        ]
+
+
+def _build_plan(
+    destinations: list[dict[str, Any]],
+    orders: dict[str, Any] | None,
+    start_id: int | None,
+) -> list[dict[str, Any]]:
+    """Destination 스냅샷과 재개 위치로 실행 계획을 구성한다."""
+    plan = build_destination_plan(destinations, orders)
+    try:
+        start_order = get_plan_start_order(plan, start_id)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return filter_plan_from_order(plan, start_order)
 
 
 def _run_parallel_destination(
@@ -221,7 +286,7 @@ def _run_batch_destination_action(
     return results, deferred, errors
 
 
-def _run_dispatch_group_batch(
+def run_dispatch_group_batch(
     jobs: list[dict[str, Any]], worker_id: str,
 ) -> None:
     """같은 폴더 이벤트의 실행 계획을 처리하며 순서별 버퍼 설정을 적용한다."""
@@ -230,37 +295,11 @@ def _run_dispatch_group_batch(
 
     first_job = jobs[0]
     group_id = int(first_job['group_id'])
+    destinations = _resolve_group_destinations(
+        group_id, first_job.get('destination_ids'),
+    )
+    job_ids = [int(job['id']) for job in jobs]
     with F.app.app_context():
-        if first_job.get('destination_ids'):
-            snapshot_ids = [int(item) for item in first_job['destination_ids']]
-            destination_rows = db.session.query(ModelFPDestination).filter(
-                ModelFPDestination.id.in_(snapshot_ids)
-            ).all()
-            destination_by_id = {
-                destination.id: destination for destination in destination_rows
-            }
-            missing_ids = [
-                item for item in snapshot_ids if item not in destination_by_id
-            ]
-            if missing_ids:
-                raise RuntimeError(
-                    f'접수 당시 실행 동작이 삭제되었습니다. destination_ids={missing_ids}'
-                )
-            destinations = [
-                resolve_destination_config(
-                    destination_by_id[item].as_dict(),
-                    destination_by_id[item].profile.as_dict(),
-                )
-                for item in snapshot_ids
-            ]
-        else:
-            destinations = [
-                resolve_destination_config(item.as_dict(), item.profile.as_dict())
-                for item in ModelFPDestination.get_by_group(group_id)
-                if item.enabled
-            ]
-
-        job_ids = [int(job['id']) for job in jobs]
         log_rows = db.session.query(
             ModelFPDispatchLog.job_id,
             ModelFPDispatchLog.destination_id,
@@ -283,18 +322,13 @@ def _run_dispatch_group_batch(
             key = (row.job_id, row.destination_id)
             transient_attempts[key] = transient_attempts.get(key, 0) + 1
 
-    plan = build_destination_plan(
-        destinations, first_job.get('destination_orders'),
-    )
     start_destination_id = (
         first_job.get('current_destination_id')
         or first_job.get('start_destination_id')
     )
-    try:
-        start_order = get_plan_start_order(plan, start_destination_id)
-    except ValueError as exc:
-        raise RuntimeError(str(exc)) from exc
-    plan = filter_plan_from_order(plan, start_order)
+    plan = _build_plan(
+        destinations, first_job.get('destination_orders'), start_destination_id,
+    )
 
     stopped_job_ids = set()
     batch_errors: dict[int, Exception] = {}
@@ -315,7 +349,7 @@ def _run_dispatch_group_batch(
             and not any(job.get('force') for job in jobs)
             and any(item['interval'] > 0 for item in plan_group_settings)
         ):
-            plan_group_buffer_state = _prepare_dispatch_buffer_plan_order_state(
+            plan_group_buffer_state = prepare_dispatch_buffer_plan_order_state(
                 jobs, worker_id, int(plan_group['order']),
             )
 
@@ -412,7 +446,7 @@ def _run_dispatch_group_batch(
             }
             for job in jobs:
                 if int(job['id']) in plan_group_job_ids:
-                    _set_dispatch_job_progress(
+                    set_dispatch_job_progress(
                         job['id'],
                         worker_id,
                         int(plan_group['destinations'][0]['id']),
@@ -468,7 +502,7 @@ def _run_dispatch_group_batch(
         elif target_specs:
             spec = target_specs[0]
             for job in spec['jobs']:
-                _set_dispatch_job_progress(
+                set_dispatch_job_progress(
                     job['id'],
                     worker_id,
                     int(spec['destination']['id']),
@@ -514,14 +548,14 @@ def _run_dispatch_group_batch(
             )
 
     for job in jobs:
-        _set_dispatch_job_progress(job['id'], worker_id, None, 'GROUP')
+        set_dispatch_job_progress(job['id'], worker_id, None, 'GROUP')
 
     if batch_errors:
         first_error = next(iter(batch_errors.values()))
         raise DispatchBatchOutcomeError(batch_errors) from first_error
 
 
-def _run_dispatch_group(
+def run_dispatch_group(
     group_id: int, fp_item_id: int | None,
     item_override: dict[str, Any], raw_data: dict[str, Any],
     start_destination_id: int | None = None,
@@ -532,50 +566,8 @@ def _run_dispatch_group(
     action_attempts: int = 0,
 ) -> list[dict[str, Any]]:
     """그룹의 실행 계획을 처리하고 병렬 동작의 미완료 작업부터 재개한다."""
-    with F.app.app_context():
-        group_item = ModelFPDispatchGroup.get_by_id(int(group_id))
-        if group_item is None:
-            raise RuntimeError(
-                f'Destination 그룹을 찾을 수 없습니다. group_id={group_id}'
-            )
-
-        if destination_ids:
-            snapshot_ids = [int(destination_id) for destination_id in destination_ids]
-            destination_rows = db.session.query(ModelFPDestination).filter(
-                ModelFPDestination.id.in_(snapshot_ids)
-            ).all()
-            destination_by_id = {
-                destination.id: destination for destination in destination_rows
-            }
-            missing_ids = [
-                destination_id
-                for destination_id in snapshot_ids
-                if destination_id not in destination_by_id
-            ]
-            if missing_ids:
-                raise RuntimeError(
-                    f'접수 당시 실행 동작이 삭제되었습니다. destination_ids={missing_ids}'
-                )
-            destinations = [
-                resolve_destination_config(
-                    destination_by_id[destination_id].as_dict(),
-                    destination_by_id[destination_id].profile.as_dict(),
-                )
-                for destination_id in snapshot_ids
-            ]
-        else:
-            destinations = [
-                resolve_destination_config(item.as_dict(), item.profile.as_dict())
-                for item in ModelFPDestination.get_by_group(group_id)
-                if item.enabled
-            ]
-
-    plan = build_destination_plan(destinations, destination_orders)
-    try:
-        start_order = get_plan_start_order(plan, start_destination_id)
-    except ValueError as exc:
-        raise RuntimeError(str(exc)) from exc
-    plan = filter_plan_from_order(plan, start_order)
+    destinations = _resolve_group_destinations(group_id, destination_ids)
+    plan = _build_plan(destinations, destination_orders, start_destination_id)
 
     completed_destination_statuses = {}
     transient_attempt_counts = {}
@@ -627,7 +619,7 @@ def _run_dispatch_group(
         if active_destinations:
             if len(plan_group_destinations) > 1:
                 if job_id is not None:
-                    _set_dispatch_job_progress(
+                    set_dispatch_job_progress(
                         job_id, worker_id, int(plan_group_destinations[0]['id']), 'PARALLEL',
                     )
                 plan_group_results = _run_parallel_destination_plan_group(
@@ -651,7 +643,7 @@ def _run_dispatch_group(
                         reason=dispatcher.worker_queue_reason,
                     )
                 if job_id is not None:
-                    _set_dispatch_job_progress(
+                    set_dispatch_job_progress(
                         job_id, worker_id, int(destination['id']), RATE_LIMIT_EXECUTION_STAGE,
                     )
                 result = run_single_dispatch(
@@ -687,5 +679,5 @@ def _run_dispatch_group(
             break
 
     if job_id is not None:
-        _set_dispatch_job_progress(job_id, worker_id, None, 'GROUP')
+        set_dispatch_job_progress(job_id, worker_id, None, 'GROUP')
     return results

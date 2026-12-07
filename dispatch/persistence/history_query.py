@@ -30,6 +30,36 @@ def _json_array_contains_id(
     ).correlate(job_item).exists()
 
 
+def _job_covers_destination(
+    session: Any,
+    job_item: Any,
+    destination_id: Any,
+    job_log: Any,
+    destination: Any,
+) -> Any:
+    """작업 스냅샷 또는 현재 실행 상태에 해당 동작이 포함되는지 확인한다."""
+    job_log_exists = session.query(job_log.id).filter(
+        job_log.job_id == job_item.id,
+        job_log.destination_id == destination_id,
+    ).exists()
+    enabled_step_exists = session.query(destination.id).filter(
+        destination.group_id == job_item.group_id,
+        destination.id == destination_id,
+        destination.enabled == True,
+    ).exists()
+    empty_snapshot = or_(
+        job_item.destination_ids == [],
+        job_item.destination_ids.is_(None),
+    )
+    return or_(
+        _json_array_contains_id(session, job_item, destination_id),
+        job_item.start_destination_id == destination_id,
+        job_item.current_destination_id == destination_id,
+        job_log_exists,
+        and_(empty_snapshot, enabled_step_exists),
+    )
+
+
 def build_dispatch_event_status_filters(
     session: Any, item_model: Any,
 ) -> dict[str, Any]:
@@ -45,32 +75,6 @@ def build_dispatch_event_status_filters(
     legacy_job = aliased(ModelFPDispatchJob)
     legacy_job_log = aliased(ModelFPDispatchLog)
     legacy_job_destination = aliased(ModelFPDestination)
-
-    def job_covers_destination(
-        job_item: Any, destination_id: Any,
-        job_log: Any, destination: Any,
-    ) -> Any:
-        """작업 스냅샷 또는 현재 실행 상태에 해당 동작이 포함되는지 확인한다."""
-        job_log_exists = session.query(job_log.id).filter(
-            job_log.job_id == job_item.id,
-            job_log.destination_id == destination_id,
-        ).exists()
-        enabled_step_exists = session.query(destination.id).filter(
-            destination.group_id == job_item.group_id,
-            destination.id == destination_id,
-            destination.enabled == True,
-        ).exists()
-        empty_snapshot = or_(
-            job_item.destination_ids == [],
-            job_item.destination_ids.is_(None),
-        )
-        return or_(
-            _json_array_contains_id(session, job_item, destination_id),
-            job_item.start_destination_id == destination_id,
-            job_item.current_destination_id == destination_id,
-            job_log_exists,
-            and_(empty_snapshot, enabled_step_exists),
-        )
 
     has_running = session.query(job.id).filter(
         job.fp_item_id == item_model.id,
@@ -132,9 +136,12 @@ def build_dispatch_event_status_filters(
         newer_job.fp_item_id == log.fp_item_id,
         newer_job.group_id == source_job_group_id,
         newer_job.id > log.job_id,
-        job_covers_destination(
-            newer_job, log.destination_id,
-            newer_job_log, newer_job_destination,
+        _job_covers_destination(
+            session,
+            newer_job,
+            log.destination_id,
+            newer_job_log,
+            newer_job_destination,
         ),
     ).exists()
 
@@ -144,9 +151,12 @@ def build_dispatch_event_status_filters(
     legacy_job_for_action = session.query(legacy_job.id).filter(
         legacy_job.fp_item_id == log.fp_item_id,
         legacy_job.group_id == legacy_group_id,
-        job_covers_destination(
-            legacy_job, log.destination_id,
-            legacy_job_log, legacy_job_destination,
+        _job_covers_destination(
+            session,
+            legacy_job,
+            log.destination_id,
+            legacy_job_log,
+            legacy_job_destination,
         ),
     ).exists()
 

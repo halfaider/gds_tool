@@ -48,6 +48,7 @@ class KavitaDispatcher(BaseDispatcher):
         request_url = ''
         headers: dict[str, Any] = {}
         body: dict[str, Any] | None = None
+        session: requests.Session | None = None
         try:
             context = get_event_context(destination, item, raw)
             if context.get('path_error'):
@@ -145,7 +146,7 @@ class KavitaDispatcher(BaseDispatcher):
                 headers, body, exc, started_at,
             )
         finally:
-            if 'session' in locals():
+            if session is not None:
                 session.close()
 
     def execute(

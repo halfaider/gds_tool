@@ -5,7 +5,7 @@ from typing import Any
 from . import ingress as _ingress
 from .events import notify_dispatch_log_updated
 from .ingress import DispatchEventResult, find_matching_dispatch_groups
-from .queue import _enqueue_dispatch_group
+from .queue import enqueue_dispatch_group
 from ...socketio_batch import notify_dispatch_socket_event
 
 
@@ -17,7 +17,7 @@ def dispatch_event(
         db_item,
         raw_data=raw_data,
         group_matcher=find_matching_dispatch_groups,
-        enqueue_group=_enqueue_dispatch_group,
+        enqueue_group=enqueue_dispatch_group,
         status_notifier=notify_dispatch_log_updated,
         socket_notifier=notify_dispatch_socket_event,
     )

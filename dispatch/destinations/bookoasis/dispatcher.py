@@ -140,20 +140,10 @@ def _get_bookoasis_scan_data(
     return target_path, library_type, library, relative_path, is_folder
 
 
-def dispatch_bookoasis(
-    destination: dict[str, Any], item: dict[str, Any],
-    raw: dict[str, Any], default_timeout: int = 60,
-) -> dict[str, Any]:
-    """저장된 라이브러리 매핑과 웹훅 토큰으로 스캔 요청을 실행한다."""
-    return BookOasisDispatcher()._execute(
-        destination, item, raw, default_timeout=default_timeout,
-    )
-
-
 class BookOasisDispatcher(BaseDispatcher):
     """저장된 라이브러리 매핑을 사용해 BookOasis 스캔을 실행한다."""
 
-    def _execute(
+    def execute(
         self, destination: dict[str, Any], item: dict[str, Any],
         raw: dict[str, Any], default_timeout: int = 10,
     ) -> dict[str, Any]:
@@ -212,14 +202,6 @@ class BookOasisDispatcher(BaseDispatcher):
                 destination, item, raw, method, request_url,
                 headers, request_body, exc, started_at,
             )
-
-    def execute(
-        self, destination: dict[str, Any], item: dict[str, Any],
-        raw: dict[str, Any], default_timeout: int = 10,
-    ) -> dict[str, Any]:
-        return dispatch_bookoasis(
-            destination, item, raw, default_timeout=default_timeout,
-        )
 
     def execute_batch(
         self, destination: dict[str, Any], events: list[dict[str, Any]],

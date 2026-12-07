@@ -22,10 +22,10 @@ from ...policies.rate_limit import (
 )
 from ..queue import (
     DispatchDeferred,
-    _claim_dispatch_job,
-    _defer_dispatch_job,
-    _finish_dispatch_job,
-    _dispatch_job_heartbeat,
+    claim_dispatch_job,
+    defer_dispatch_job,
+    finish_dispatch_job,
+    dispatch_jobs_heartbeat,
 )
 
 
@@ -56,19 +56,18 @@ def _resume_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> bool:
 def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
     """Discord 공용 큐에서 단건 또는 같은 폴더의 embed 배치를 전송한다."""
     batch_jobs = job.get('batch_jobs') or [job]
-    heartbeat_stops = []
-    heartbeats = []
-    for batch_job in batch_jobs:
-        heartbeat_stop = Event()
-        heartbeat = Thread(
-            target=_dispatch_job_heartbeat,
-            args=(batch_job['id'], worker_id, heartbeat_stop),
-            name=f'gds-discord-destination-lease-{batch_job["id"]}',
-            daemon=True,
-        )
-        heartbeat.start()
-        heartbeat_stops.append(heartbeat_stop)
-        heartbeats.append(heartbeat)
+    heartbeat_stop = Event()
+    heartbeat = Thread(
+        target=dispatch_jobs_heartbeat,
+        args=(
+            [int(batch_job['id']) for batch_job in batch_jobs],
+            worker_id,
+            heartbeat_stop,
+        ),
+        name=f'gds-discord-destination-lease-batch-{job["id"]}',
+        daemon=True,
+    )
+    heartbeat.start()
 
     try:
         destination_id = job.get('current_destination_id')
@@ -155,7 +154,7 @@ def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
                     action_attempts=deferred.action_attempts,
                     reason=deferred.reason,
                 )
-                _defer_dispatch_job(batch_job, worker_id, discord_deferred)
+                defer_dispatch_job(batch_job, worker_id, discord_deferred)
             except Exception:
                 P.logger.exception(
                     'Failed to defer Discord job=%s', batch_job['id'],
@@ -167,20 +166,18 @@ def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
         )
         for batch_job in batch_jobs:
             try:
-                _finish_dispatch_job(batch_job, worker_id, error=exc)
+                finish_dispatch_job(batch_job, worker_id, error=exc)
             except Exception:
                 P.logger.exception(
                     'Failed to update Discord job status: job_id=%s',
                     batch_job['id'],
                 )
     finally:
-        for heartbeat_stop in heartbeat_stops:
-            heartbeat_stop.set()
-        for heartbeat in heartbeats:
-            heartbeat.join(timeout=1)
+        heartbeat_stop.set()
+        heartbeat.join(timeout=1)
 
 
-def _discord_dispatch_worker_loop(
+def discord_dispatch_worker_loop(
     stop_event: Event, worker_id: str, poll_interval: float = 1.0,
 ) -> None:
     """Discord 전용 작업 대기열을 순차 처리한다."""
@@ -191,7 +188,7 @@ def _discord_dispatch_worker_loop(
             if global_wait > 0:
                 stop_event.wait(min(global_wait, 60.0))
                 continue
-            job = _claim_dispatch_job(
+            job = claim_dispatch_job(
                 worker_id,
                 queue_policy=DiscordDispatcher.worker_queue_policy,
             )

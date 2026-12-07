@@ -3,7 +3,6 @@
 import ntpath
 import posixpath
 from collections.abc import Collection
-from pathlib import PurePosixPath
 from types import ModuleType
 from typing import Any
 
@@ -42,11 +41,13 @@ def resolve_is_folder(
 
 
 def get_folder_buffer_key(item_dict: dict[str, Any]) -> str:
-    """GDS POSIX 경로에서 이벤트를 묶을 부모 폴더 키를 반환한다."""
-    path = str((item_dict or {}).get('gds_path') or '').strip().rstrip('/')
+    """GDS 경로 형식에 맞춰 이벤트를 묶을 부모 폴더 키를 반환한다."""
+    path = str((item_dict or {}).get('gds_path') or '').strip()
     if not path:
         return ''
 
-    parent = PurePosixPath(path).parent
-    # PurePosixPath는 부모가 없는 상대 경로에 '.'를 반환하므로 dirname과 맞춘다.
-    return '' if parent == PurePosixPath('.') and '/' not in path else str(parent)
+    path_module = get_path_module(path)
+    normalized_path = path_module.normpath(path)
+    parent = path_module.dirname(normalized_path)
+    # 루트 자체에는 상위 폴더가 없으므로 버퍼 그룹핑 대상에서 제외한다.
+    return '' if parent in ('', '.') or parent == normalized_path else parent

@@ -12,19 +12,19 @@ from ....model import ModelFPItem
 from ...persistence.models import ModelFPDispatchJob
 from ....setup import F, P, db
 from ...destinations.discord.dispatcher import DiscordDispatcher
-from .discord import _discord_dispatch_worker_loop
+from .discord import discord_dispatch_worker_loop
 from ..dispatch import dispatch_event
 from ..orchestrator import (
     DispatchBatchOutcomeError,
-    _run_dispatch_group,
-    _run_dispatch_group_batch,
+    run_dispatch_group,
+    run_dispatch_group_batch,
 )
 from ..queue import (
     DispatchDeferred,
-    _claim_dispatch_job,
-    _defer_dispatch_job,
-    _finish_dispatch_job,
-    _dispatch_job_heartbeat,
+    claim_dispatch_job,
+    defer_dispatch_job,
+    finish_dispatch_job,
+    dispatch_jobs_heartbeat,
 )
 
 
@@ -40,26 +40,25 @@ _DISPATCH_MANAGER_LOCK = Lock()
 def _execute_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
     """Dispatch 작업 또는 같은 폴더의 배치 작업을 실행한다."""
     batch_jobs = job.get('batch_jobs') or [job]
-    heartbeat_stops = []
-    heartbeats = []
-    for batch_job in batch_jobs:
-        heartbeat_stop = Event()
-        heartbeat = Thread(
-            target=_dispatch_job_heartbeat,
-            args=(batch_job['id'], worker_id, heartbeat_stop),
-            name=f'gds-dispatch-lease-{batch_job["id"]}',
-            daemon=True,
-        )
-        heartbeat.start()
-        heartbeat_stops.append(heartbeat_stop)
-        heartbeats.append(heartbeat)
+    heartbeat_stop = Event()
+    heartbeat = Thread(
+        target=dispatch_jobs_heartbeat,
+        args=(
+            [int(batch_job['id']) for batch_job in batch_jobs],
+            worker_id,
+            heartbeat_stop,
+        ),
+        name=f'gds-dispatch-lease-batch-{job["id"]}',
+        daemon=True,
+    )
+    heartbeat.start()
 
     try:
         if job.get('buffered'):
-            _run_dispatch_group_batch(batch_jobs, worker_id)
+            run_dispatch_group_batch(batch_jobs, worker_id)
         else:
             current_destination_id = job.get('current_destination_id')
-            _run_dispatch_group(
+            run_dispatch_group(
                 job['group_id'],
                 job['fp_item_id'],
                 job['item_data'],
@@ -73,7 +72,7 @@ def _execute_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
                 action_attempts=job.get('action_attempts', 0),
             )
         for batch_job in batch_jobs:
-            _finish_dispatch_job(batch_job, worker_id)
+            finish_dispatch_job(batch_job, worker_id)
     except DispatchBatchOutcomeError as outcome:
         for batch_job in batch_jobs:
             job_id = int(batch_job['id'])
@@ -81,11 +80,11 @@ def _execute_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
                 if outcome.deferred is not None:
                     # 같은 실행 순서의 다른 동작이 대기 중이면 오류 작업도 함께 보류한다.
                     # 재개 시 미완료 동작을 다시 확인한 뒤 최종 실패 여부를 결정한다.
-                    _defer_dispatch_job(
+                    defer_dispatch_job(
                         batch_job, worker_id, outcome.deferred,
                     )
                 else:
-                    _finish_dispatch_job(
+                    finish_dispatch_job(
                         batch_job,
                         worker_id,
                         error=outcome.errors.get(job_id),
@@ -97,7 +96,7 @@ def _execute_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
     except DispatchDeferred as deferred:
         for batch_job in batch_jobs:
             try:
-                _defer_dispatch_job(batch_job, worker_id, deferred)
+                defer_dispatch_job(batch_job, worker_id, deferred)
             except Exception:
                 P.logger.exception(
                     'Failed to defer job=%s', batch_job['id'],
@@ -109,16 +108,14 @@ def _execute_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
         )
         for batch_job in batch_jobs:
             try:
-                _finish_dispatch_job(batch_job, worker_id, error=exc)
+                finish_dispatch_job(batch_job, worker_id, error=exc)
             except Exception:
                 P.logger.exception(
                     'Failed to update job status: job_id=%s', batch_job['id'],
                 )
     finally:
-        for heartbeat_stop in heartbeat_stops:
-            heartbeat_stop.set()
-        for heartbeat in heartbeats:
-            heartbeat.join(timeout=1)
+        heartbeat_stop.set()
+        heartbeat.join(timeout=1)
 
 
 def _dispatch_worker_loop(stop_event: Event, worker_id: str) -> None:
@@ -127,7 +124,7 @@ def _dispatch_worker_loop(stop_event: Event, worker_id: str) -> None:
 
     while not stop_event.is_set():
         try:
-            job = _claim_dispatch_job(worker_id)
+            job = claim_dispatch_job(worker_id)
         except Exception:
             with F.app.app_context():
                 db.session.rollback()
@@ -182,7 +179,7 @@ def start_dispatch_workers() -> None:
             thread_pool.submit(_dispatch_worker_loop, stop_event, worker_id)
         for index in range(_DISCORD_DISPATCH_WORKERS):
             worker_id = f'{uuid.uuid4().hex}:discord:{index + 1}'
-            thread_pool.submit(_discord_dispatch_worker_loop, stop_event, worker_id, _DISPATCH_POLL_INTERVAL)
+            thread_pool.submit(discord_dispatch_worker_loop, stop_event, worker_id, _DISPATCH_POLL_INTERVAL)
 
     P.logger.info(
         'Started DB-backed Dispatch ThreadPool '

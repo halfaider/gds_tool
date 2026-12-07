@@ -12,7 +12,7 @@ from ..persistence.models import (
     ModelFPDispatchLog,
 )
 from ...setup import F, P, db
-from .history_data import _build_dispatch_event_data
+from .history_data import build_dispatch_event_data
 from ..persistence.history_query import build_dispatch_event_status_filters
 from .payload import parse_json_object
 
@@ -238,7 +238,7 @@ class DispatchHistoryHandlerMixin:
 
             event_rows = []
             for item in item_rows:
-                event_data = _build_dispatch_event_data(
+                event_data = build_dispatch_event_data(
                     item,
                     jobs_by_event.get(item.id, []),
                     logs_by_event.get(item.id, []),
@@ -304,7 +304,7 @@ class DispatchHistoryHandlerMixin:
                 destinations_by_group.setdefault(destination.group_id, []).append(
                     destination
                 )
-            event_data = _build_dispatch_event_data(
+            event_data = build_dispatch_event_data(
                 item, jobs, logs, groups_by_id, destinations_by_group,
             )
         return {'ret': 'success', 'data': event_data}

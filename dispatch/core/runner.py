@@ -11,7 +11,7 @@ from .settings import get_default_timeout, get_dispatch_max_retries
 from ..config.presets import get_destination_presets
 from ..persistence.logs import save_dispatch_log
 from .events import notify_dispatch_log_updated
-from .queue import DispatchDeferred, _set_dispatch_job_progress
+from .queue import DispatchDeferred, set_dispatch_job_progress
 from ..policies.rate_limit import get_retry_decision
 from ..domain.paths import get_folder_buffer_key
 from ..domain.metadata import normalize_event_item
@@ -95,7 +95,7 @@ def run_single_dispatch(
             )
 
     if job_id is not None and not worker_dispatch:
-        _set_dispatch_job_progress(
+        set_dispatch_job_progress(
             job_id, worker_id, destination_id, 'REQUESTING',
         )
 
@@ -207,7 +207,7 @@ def run_buffered_dispatch_batch(
     # 병렬 실행에서는 그룹 실행기가 실행 계획 순서별 공통 상태를 관리한다.
     if update_progress:
         for job in jobs:
-            _set_dispatch_job_progress(
+            set_dispatch_job_progress(
                 job.get('id'), worker_id, destination_id, 'REQUESTING',
             )
 

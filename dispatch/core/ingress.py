@@ -17,7 +17,7 @@ from ..destinations.registry import get_dispatcher
 from ..config.presets import get_destination_presets
 from ..config.profile import resolve_destination_config
 from .events import notify_dispatch_log_updated
-from .queue import _enqueue_dispatch_group
+from .queue import enqueue_dispatch_group
 
 
 def find_matching_dispatch_groups(
@@ -178,7 +178,7 @@ def dispatch_event(
         record_failure_logs = not bool(item_dict.get('dispatch_failure_logged'))
 
         find_groups = group_matcher or find_matching_dispatch_groups
-        enqueue = enqueue_group or _enqueue_dispatch_group
+        enqueue = enqueue_group or enqueue_dispatch_group
         notify_socket = socket_notifier or notify_dispatch_socket_event
         matched_groups = find_groups(item_dict, raw_data=raw_data)
         matched_ids = tuple(int(entry['group']['id']) for entry in matched_groups)
