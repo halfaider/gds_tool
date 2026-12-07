@@ -154,12 +154,12 @@
 
 .dispatch-editor,
 .dispatch-template-source,
-.destination-type-settings,
+.form-row.destination-type-settings,
 .dispatch-inject-result {
   display: none;
 }
 
-.destination-type-settings.is-visible {
+.form-row.destination-type-settings.is-visible {
   display: flex;
 }
 
