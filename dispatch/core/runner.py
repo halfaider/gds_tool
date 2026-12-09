@@ -181,9 +181,9 @@ def run_buffered_dispatch_batch(
         events.append({'item_data': item_data, 'raw_data': raw_data})
 
     dispatcher = get_dispatcher(destination_dict, get_destination_presets())
-    attempt = max(
-        [int(job.get('action_attempts') or 0) for job in jobs] + [retry_count]
-    )
+    # 호출부가 현재 Destination 기준으로 계산한 재시도 횟수를 단일 기준으로 사용한다.
+    # action_attempts는 Job의 현재 Destination에만 연결되므로 병렬 형제 동작에 재사용하지 않는다.
+    attempt = max(0, int(retry_count or 0))
     wait_seconds = dispatcher.get_pre_execution_wait_seconds(
         destination_id,
         int(destination_dict.get('rate_limit_count') or 0),

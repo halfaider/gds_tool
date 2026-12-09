@@ -172,9 +172,6 @@ def build_dispatch_event_data(
                     status = 'PENDING'
             elif not step_logs and job.status in ('PENDING', 'RUNNING'):
                 status = 'PENDING'
-            elif not step_logs and job.status == 'FAILED':
-                status = 'ERROR'
-
             retry_state = None
             if (
                 job.current_destination_id == step.id

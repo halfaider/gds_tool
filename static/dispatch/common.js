@@ -12,26 +12,6 @@ var draft_destinations = [];
 var draft_destination_seq = 0;
 var current_draft_destination_id = null;
 
-var current_log_page = 1;
-var current_log_total_pages = 1;
-var current_log_list = [];
-var dispatch_log_overflow_item_ids = {};
-var selected_dispatch_event_ids = {};
-var dispatch_event_bulk_retry_in_progress = false;
-
-var dispatch_log_socket = null;
-var dispatch_log_list_request_id = 0;
-var dispatch_log_refresh_timer = null;
-var dispatch_log_refresh_pending = false;
-var dispatch_log_refresh_in_progress = false;
-var dispatch_log_live_refresh_enabled = true;
-var dispatch_log_last_interaction = 0;
-var pending_new_fp_item_ids = {};
-var new_fp_item_notification_timer = null;
-var dispatch_log_detail_refresh_timer = null;
-var dispatch_log_detail_refresh_pending_ids = {};
-var dispatch_log_detail_refresh_in_progress_ids = {};
-
 function escapeHtml(str) {
   return String(str || '').replace(/[&<>"']/g, function(m) {
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m];
@@ -66,12 +46,15 @@ function open_action_confirm(title, message, target, note, callback) {
   }
 
   var trigger = document.activeElement;
-  var triggerInfo = null;
+  var triggerScrollTop = $(window).scrollTop();
   var triggerButton = $(trigger);
+  var preserveScroll = triggerButton.hasClass('dispatch-history-action');
+  var triggerInfo = null;
   if (triggerButton.hasClass('event-action-retry-btn')) {
     triggerInfo = {
       type: 'action',
       eventId: triggerButton.data('event-id'),
+      jobId: triggerButton.data('job-id'),
       groupId: triggerButton.data('group-id'),
       destinationId: triggerButton.data('destination-id')
     };
@@ -79,6 +62,10 @@ function open_action_confirm(title, message, target, note, callback) {
     triggerInfo = {
       type: 'event',
       eventId: triggerButton.data('id')
+    };
+  } else if (triggerButton.is('#dispatch_log_bulk_retry_btn')) {
+    triggerInfo = {
+      type: 'bulk'
     };
   }
 
@@ -93,7 +80,7 @@ function open_action_confirm(title, message, target, note, callback) {
         $(focusTarget).is(':disabled')
       ) {
         focusTarget = null;
-        if (triggerInfo) {
+        if (triggerInfo && triggerInfo.type !== 'bulk') {
           var eventRow = $('#log_list_tbody .event-log-row').filter(function() {
             return String($(this).data('event-id')) === String(triggerInfo.eventId);
           }).first();
@@ -102,7 +89,8 @@ function open_action_confirm(title, message, target, note, callback) {
             var actionButton = eventRow.next('.event-detail-row')
               .find('.event-action-retry-btn').filter(function() {
                 var button = $(this);
-                return String(button.data('group-id')) === String(triggerInfo.groupId) &&
+                return String(button.data('job-id')) === String(triggerInfo.jobId) &&
+                  String(button.data('group-id')) === String(triggerInfo.groupId) &&
                   String(button.data('destination-id')) === String(triggerInfo.destinationId);
               }).first();
             if (actionButton.length && !actionButton.is(':disabled')) {
@@ -118,13 +106,24 @@ function open_action_confirm(title, message, target, note, callback) {
       }
 
       if (
-        focusTarget &&
-        $.contains(document, focusTarget) &&
-        !$(focusTarget).is(':disabled')
+        !focusTarget ||
+        !$.contains(document, focusTarget) ||
+        $(focusTarget).is(':disabled')
       ) {
-        focusTarget.focus();
-      } else {
-        $('#log_search').trigger('focus');
+        focusTarget = $('#log_search')[0];
+      }
+
+      if (focusTarget) {
+        if (preserveScroll) {
+          try {
+            focusTarget.focus({preventScroll: true});
+          } catch (error) {
+            focusTarget.focus();
+          }
+          $(window).scrollTop(triggerScrollTop);
+        } else {
+          focusTarget.focus();
+        }
       }
     }
   );
@@ -158,40 +157,10 @@ function open_action_confirm(title, message, target, note, callback) {
 // 페이지 초기화 및 배포 설정
 // -----------------------------------------------------------------------------
 $(document).ready(function(){
-  // 페이지를 새로 열면 목록 자동 갱신을 기본 활성화한다.
-  dispatch_log_live_refresh_enabled = true;
-  var liveRefreshToggle = $('#dispatch_log_live_refresh');
-  liveRefreshToggle
-    .prop('checked', true)
-    .bootstrapToggle({on: '갱신', off: '유지'});
-  liveRefreshToggle
-    .off('change.dispatchLogRefresh')
-    .on('change.dispatchLogRefresh', function() {
-      dispatch_log_live_refresh_enabled = $(this).is(':checked');
-      if (dispatch_log_live_refresh_enabled) {
-        // 비활성화 중 쌓인 신규 이벤트를 한 번에 반영한다.
-        request_dispatch_log_refresh(null, true);
-      } else {
-        if (dispatch_log_refresh_timer) {
-          clearTimeout(dispatch_log_refresh_timer);
-          dispatch_log_refresh_timer = null;
-        }
-        if (new_fp_item_notification_timer) {
-          clearTimeout(new_fp_item_notification_timer);
-          new_fp_item_notification_timer = null;
-        }
-        pending_new_fp_item_ids = {};
-        dispatch_log_refresh_pending = false;
-        update_dispatch_log_live_status();
-      }
-    });
-
   // 프로필 설정과 실행 동작별 정책을 각각 실제 편집 모달로 이동한다.
   move_template_fields('#profileModalSource', '#profileEditorFields');
   move_template_fields('#destinationEditorSource', '#destinationEditorFields');
 
 
   load_destinations();
-  load_log_state();
-  connect_dispatch_socket();
 });

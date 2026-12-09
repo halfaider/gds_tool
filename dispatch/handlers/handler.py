@@ -45,6 +45,7 @@ class FPDispatchHandler(
         'dispatch_inject': '_handle_dispatch_inject',
         'dispatch_log_state': '_handle_dispatch_log_state',
         'dispatch_log_list': '_handle_dispatch_log_list',
+        'dispatch_log_updates': '_handle_dispatch_log_updates',
         'dispatch_event_detail': '_handle_dispatch_event_detail',
         'dispatch_event_retry': '_handle_dispatch_event_retry',
         'dispatch_event_retry_bulk': '_handle_dispatch_event_retry_bulk',

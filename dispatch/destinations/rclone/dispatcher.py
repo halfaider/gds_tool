@@ -454,14 +454,8 @@ def _forget_rclone_vfs_batch(
                 request_url=endpoint,
                 **request_log,
             )
-        if not forgotten_paths.issubset(set(forgotten)):
-            missing_paths = sorted(forgotten_paths - set(forgotten))
-            raise RcloneVFSRefreshError(
-                f'Rclone VFS forget 응답에 일부 경로가 없습니다: {missing_paths}',
-                status_code=status_code,
-                request_url=endpoint,
-                **request_log,
-            )
+        # 단건 forget과 동일하게 이미 캐시에 없는 경로는 성공적인 no-op으로 취급한다.
+        # Rclone은 실제로 제거된 항목만 forgotten 목록에 반환할 수 있다.
         return _log_rclone_vfs_success(
             'forget', endpoint, status_code, request_data,
             f'{len(forgotten_paths)}개 경로',

@@ -27,12 +27,15 @@ def classify_group_status(
     if job_status == 'PENDING':
         return 'PENDING'
 
-    has_failed = job_status == 'FAILED' or any(
+    has_failed_action = any(
         is_failed_action_status(status) for status in action_statuses
     )
-    if has_failed and any(status == 'SUCCESS' for status in action_statuses):
+    has_success_action = any(
+        status == 'SUCCESS' for status in action_statuses
+    )
+    if has_failed_action and has_success_action:
         return 'PARTIAL'
-    if has_failed:
+    if job_status == 'FAILED' or has_failed_action:
         return 'FAILED'
     return 'SUCCESS'
 
@@ -50,18 +53,23 @@ def classify_event_status(
     has_pending = dispatch_status == 'PENDING' or any(
         status == 'PENDING' for status, _ in job_states
     )
-    has_failed = any(
-        status == 'FAILED' for status, _ in job_states
-    ) or any(is_failed_action_status(status) for status in action_statuses)
-    has_success = any(status == 'SUCCESS' for status in action_statuses)
+    has_failed_job = any(
+        status == 'FAILED' for status, _stage in job_states
+    )
+    has_failed_action = any(
+        is_failed_action_status(status) for status in action_statuses
+    )
+    has_success_action = any(
+        status == 'SUCCESS' for status in action_statuses
+    )
 
     if has_running:
         return 'RUNNING'
     if has_pending:
         return 'PENDING'
-    if has_failed and has_success:
+    if has_failed_action and has_success_action:
         return 'PARTIAL'
-    if has_failed:
+    if has_failed_job or has_failed_action:
         return 'FAILED'
     if has_activity:
         return 'SUCCESS'

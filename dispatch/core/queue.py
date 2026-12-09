@@ -6,7 +6,7 @@ from threading import Event
 from typing import Any
 
 from flask import has_app_context
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 
 from ..persistence.models import (
@@ -33,6 +33,7 @@ from ..domain.paths import get_folder_buffer_key
 from ..domain.queue import DispatchQueuePolicy
 from ..domain.plan import snapshot_destination_orders
 from ..domain.status import DEDICATED_QUEUE_STAGES, RATE_LIMIT_EXECUTION_STAGE
+from ..policies.rate_limit import RETRYABLE_STATUS_CODES, RETRYABLE_STATUSES
 from .buffer import (
     create_buffer_stage_state,
     get_active_buffer_settings,
@@ -708,6 +709,54 @@ def _claim_dispatch_job_row(
     }, True
 
 
+def _get_batch_retry_signatures(
+    jobs: list[ModelFPDispatchJob],
+) -> dict[int, tuple[int, ...]]:
+    """각 작업의 Destination별 누적 일시 오류 횟수를 배치 호환 기준으로 반환한다."""
+    destination_ids = sorted({
+        int(destination_id)
+        for job in jobs
+        for destination_id in (job.destination_ids or [])
+    })
+    job_ids = [int(job.id) for job in jobs]
+    retry_counts: dict[int, dict[int, int]] = {
+        job_id: {} for job_id in job_ids
+    }
+
+    if destination_ids:
+        rows = db.session.query(
+            ModelFPDispatchLog.job_id,
+            ModelFPDispatchLog.destination_id,
+            func.count(ModelFPDispatchLog.id),
+        ).filter(
+            ModelFPDispatchLog.job_id.in_(job_ids),
+            ModelFPDispatchLog.destination_id.in_(destination_ids),
+            or_(
+                ModelFPDispatchLog.status_code.in_(RETRYABLE_STATUS_CODES),
+                ModelFPDispatchLog.status.in_(RETRYABLE_STATUSES),
+            ),
+        ).group_by(
+            ModelFPDispatchLog.job_id,
+            ModelFPDispatchLog.destination_id,
+        ).all()
+        for job_id, destination_id, count in rows:
+            retry_counts[int(job_id)][int(destination_id)] = int(count)
+
+    signatures = {}
+    for job in jobs:
+        job_id = int(job.id)
+        current_destination_id = job.current_destination_id
+        signatures[job_id] = tuple(
+            max(
+                int(job.action_attempts or 0)
+                if current_destination_id == destination_id else 0,
+                retry_counts[job_id].get(destination_id, 0),
+            )
+            for destination_id in destination_ids
+        )
+    return signatures
+
+
 def claim_dispatch_job(
     worker_id: str,
     queue_policy: DispatchQueuePolicy | None = None,
@@ -877,24 +926,38 @@ def claim_dispatch_job(
             candidate_event_data_by_job_id = _get_dispatch_job_event_data_map(
                 candidate_rows,
             )
+            folder_candidates = [
+                candidate
+                for candidate in candidate_rows
+                if (
+                    (event_data := candidate_event_data_by_job_id.get(
+                        int(candidate.id),
+                    )) is not None
+                    and get_folder_buffer_key(event_data[0]) == folder_key
+                )
+            ]
+            retry_signatures = _get_batch_retry_signatures([
+                job, *folder_candidates,
+            ])
+            first_retry_signature = retry_signatures[int(job.id)]
+            compatible_candidates = [
+                candidate for candidate in folder_candidates
+                if retry_signatures[int(candidate.id)] == first_retry_signature
+            ]
             max_batch_size = (
                 _DISPATCH_MAX_BATCH_SIZE
                 if queue_policy is None
                 else queue_policy.max_batch_size
             )
-            for candidate in candidate_rows:
+            for candidate in compatible_candidates:
                 if (
                     max_batch_size is not None
                     and len(selected_jobs) >= max_batch_size
                 ):
                     break
-                candidate_event_data = candidate_event_data_by_job_id.get(
-                    int(candidate.id),
-                )
-                if candidate_event_data is None:
-                    continue
-                if get_folder_buffer_key(candidate_event_data[0]) != folder_key:
-                    continue
+                candidate_event_data = candidate_event_data_by_job_id[
+                    int(candidate.id)
+                ]
                 selected_jobs.append((candidate, candidate_event_data))
 
         first_job_data, first_changed = _claim_dispatch_job_row(
@@ -906,11 +969,13 @@ def claim_dispatch_job(
             return None
         if first_job_data is None:
             db.session.commit()
+            notify_dispatch_log_updated(job.fp_item_id)
             return None
 
         job_data_list = [first_job_data]
+        recovery_failed_event_ids = []
         for candidate, candidate_event_data in selected_jobs[1:]:
-            candidate_data, _ = _claim_dispatch_job_row(
+            candidate_data, candidate_changed = _claim_dispatch_job_row(
                 candidate,
                 worker_id,
                 queue_policy,
@@ -921,11 +986,16 @@ def claim_dispatch_job(
             )
             if candidate_data is not None:
                 job_data_list.append(candidate_data)
+            elif candidate_changed:
+                recovery_failed_event_ids.append(candidate.fp_item_id)
 
         db.session.commit()
         notify_dispatch_log_updated([
-            job_data.get('fp_item_id')
-            for job_data in job_data_list
+            *(
+                job_data.get('fp_item_id')
+                for job_data in job_data_list
+            ),
+            *recovery_failed_event_ids,
         ])
         job_data = dict(job_data_list[0])
         job_data['batch_jobs'] = job_data_list

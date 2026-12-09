@@ -84,7 +84,7 @@ function run_destination_test(destinationId) {
     function() {
       globalSendCommandPage('dispatch_test_single', JSON.stringify(payload), null, null, function(ret) {
         showModal(ret.data || ret, '단건 배포 테스트 결과');
-        load_logs(1);
+        window.DispatchHistory.loadLogs(1);
       });
     }
   );
@@ -177,7 +177,7 @@ function run_inject(dryRun) {
   }
   globalSendCommandPage('dispatch_inject', JSON.stringify(payload), null, null, function(ret) {
     $('#inject_result_box').show().text(JSON.stringify(ret, null, 2));
-    if (!dryRun) setTimeout(function() { load_logs(1); }, 800);
+    if (!dryRun) setTimeout(function() { window.DispatchHistory.loadLogs(1); }, 800);
   });
 }
 
