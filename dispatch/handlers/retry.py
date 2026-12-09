@@ -296,7 +296,7 @@ class DispatchRetryHandlerMixin:
     def _handle_dispatch_event_action_retry(
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
-        """선택한 실행 동작과 같은 순서 및 후속 순서의 동작을 다시 실행하도록 등록한다."""
+        """선택한 실행 동작 하나만 다시 실행하도록 등록한다."""
         try:
             payload = parse_json_object(
                 arg1, label='실행 동작 재시도 데이터',
@@ -344,30 +344,8 @@ class DispatchRetryHandlerMixin:
 
                 item_data = item.as_dict()
                 raw_data = item.data if isinstance(item.data, dict) else {}
-                group_destinations = [
-                    group_destination.as_dict()
-                    for group_destination in db.session.query(ModelFPDestination).filter(
-                        ModelFPDestination.group_id == group_id,
-                    ).order_by(
-                        ModelFPDestination.sort_order,
-                        ModelFPDestination.id,
-                    ).all()
-                ]
-                start_index = next((
-                    index
-                    for index, group_destination in enumerate(group_destinations)
-                    if group_destination['id'] == destination_id
-                ), None)
-                if start_index is None:
-                    db.session.rollback()
-                    return {
-                        'ret': 'warning',
-                        'msg': '실행 계획에서 재실행할 동작을 찾을 수 없습니다.',
-                    }
-
-                retry_destinations = filter_destinations_from_order(
-                    group_destinations, destination_id,
-                )
+                # 단건 재실행은 병렬 순서나 후속 순서로 확장하지 않는다.
+                retry_destinations = [destination.as_dict()]
                 persisted = enqueue_dispatch_group(
                     group_id,
                     event_id,
@@ -405,7 +383,7 @@ class DispatchRetryHandlerMixin:
                 )
             return {
                 'ret': 'success',
-                'msg': '선택한 실행 동작과 같은 순서 및 후속 순서의 동작을 다시 등록했습니다.',
+                'msg': '선택한 실행 동작만 다시 등록했습니다.',
             }
         except Exception:
             with F.app.app_context():

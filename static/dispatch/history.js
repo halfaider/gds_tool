@@ -666,8 +666,8 @@ function render_event_detail(eventData) {
           ' data-event-id="' + eventData.id + '"' +
           ' data-group-id="' + (groupItem.group_id || '') + '"' +
           ' data-destination-id="' + (action.destination_id || '') + '"' +
-          (groupRunning ? ' disabled title="그룹 작업이 실행 중이거나 대기 중입니다."' : ' title="이 동작부터 재실행"') + '>' +
-          '이 동작부터 재실행</button>';
+          (groupRunning ? ' disabled title="그룹 작업이 실행 중이거나 대기 중입니다."' : ' title="이 동작 재실행"') + '>' +
+          '이 동작 재실행</button>';
         html += '</td></tr>';
 
         (action.details || []).forEach(function(detail) {
@@ -861,8 +861,8 @@ $('body').on('click', '.event-action-retry-btn', function() {
   };
   var actionName = button.closest('tr').find('td:first').text();
   open_action_confirm(
-    '실행 동작 재실행 확인',
-    '선택한 동작과 같은 순서의 병렬 동작 및 이후 순서의 동작을 다시 실행하시겠습니까?',
+    '이 동작 재실행 확인',
+    '선택한 실행 동작 하나만 다시 실행하시겠습니까?',
     actionName + ' (이벤트 #' + payload.event_id + ')',
     '해당 그룹에 실행 중인 작업이 있으면 등록되지 않습니다.',
     function() {

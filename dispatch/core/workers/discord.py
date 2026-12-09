@@ -53,6 +53,56 @@ def _resume_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> bool:
     return updated == 1
 
 
+def _get_discord_dispatch_action_state(
+    job_id: int,
+    destination_id: int,
+) -> tuple[Any, int]:
+    """Discord 실행 동작의 마지막 결과와 일시 오류 누적 횟수를 조회한다."""
+    with F.app.app_context():
+        last_log = db.session.query(
+            ModelFPDispatchLog.status,
+            ModelFPDispatchLog.status_code,
+        ).filter(
+            ModelFPDispatchLog.job_id == job_id,
+            ModelFPDispatchLog.destination_id == destination_id,
+        ).order_by(desc(ModelFPDispatchLog.id)).first()
+        transient_count = db.session.query(ModelFPDispatchLog).filter(
+            ModelFPDispatchLog.job_id == job_id,
+            ModelFPDispatchLog.destination_id == destination_id,
+            or_(
+                ModelFPDispatchLog.status_code.in_(RETRYABLE_STATUS_CODES),
+                ModelFPDispatchLog.status.in_(RETRYABLE_STATUSES),
+            ),
+        ).count()
+    return last_log, transient_count
+
+
+def _resume_discord_jobs(
+    jobs: list[dict[str, Any]], worker_id: str,
+) -> None:
+    """완료한 Discord 동작의 작업을 일반 그룹 실행으로 돌려보낸다."""
+    for batch_job in jobs:
+        if not _resume_discord_dispatch_job(batch_job, worker_id):
+            P.logger.warning(
+                'Could not resume Discord job=%s; worker lease is no longer owned',
+                batch_job['id'],
+            )
+
+
+def _finish_discord_jobs(
+    jobs: list[dict[str, Any]], worker_id: str,
+    error: Exception | None = None,
+) -> None:
+    """Discord 재시도가 종료된 작업을 최신 이력 기준으로 확정한다."""
+    for batch_job in jobs:
+        try:
+            finish_dispatch_job(batch_job, worker_id, error=error)
+        except Exception:
+            P.logger.exception(
+                'Failed to finalize Discord job=%s', batch_job['id'],
+            )
+
+
 def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
     """Discord 공용 큐에서 단건 또는 같은 폴더의 embed 배치를 전송한다."""
     batch_jobs = job.get('batch_jobs') or [job]
@@ -74,104 +124,119 @@ def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
         if destination_id is None:
             raise RuntimeError('Discord 큐 작업에 destination_id가 없습니다.')
 
+        max_retries = get_dispatch_max_retries()
         completed_jobs = []
+        exhausted_jobs = []
         active_jobs = []
         transient_counts = {}
         for batch_job in batch_jobs:
-            with F.app.app_context():
-                last_log_row = db.session.query(
-                    ModelFPDispatchLog.status,
-                    ModelFPDispatchLog.status_code,
-                ).filter(
-                    ModelFPDispatchLog.job_id == batch_job['id'],
-                    ModelFPDispatchLog.destination_id == destination_id,
-                ).order_by(desc(ModelFPDispatchLog.id)).first()
-                transient_count = db.session.query(ModelFPDispatchLog).filter(
-                    ModelFPDispatchLog.job_id == batch_job['id'],
-                    ModelFPDispatchLog.destination_id == destination_id,
-                    or_(
-                        ModelFPDispatchLog.status_code.in_(RETRYABLE_STATUS_CODES),
-                        ModelFPDispatchLog.status.in_(RETRYABLE_STATUSES),
-                    ),
-                ).count()
-
-            max_retries = get_dispatch_max_retries()
+            last_log, transient_count = _get_discord_dispatch_action_state(
+                int(batch_job['id']), int(destination_id),
+            )
             last_log_is_transient = (
-                last_log_row is not None
+                last_log is not None
                 and is_retryable_response({
-                    'status': last_log_row.status,
-                    'status_code': last_log_row.status_code,
+                    'status': last_log.status,
+                    'status_code': last_log.status_code,
                 })
             )
-            if last_log_row is not None and (
-                not last_log_is_transient or transient_count > max_retries
-            ):
+            if last_log is None or last_log_is_transient:
+                if last_log_is_transient and transient_count > max_retries:
+                    exhausted_jobs.append(batch_job)
+                else:
+                    active_jobs.append(batch_job)
+                    transient_counts[batch_job['id']] = transient_count
+            else:
                 completed_jobs.append(batch_job)
-            else:
-                active_jobs.append(batch_job)
-                transient_counts[batch_job['id']] = transient_count
 
+        deferred = None
+        execution_error = None
         if active_jobs:
-            if job.get('buffered'):
-                run_buffered_dispatch_batch(
-                    active_jobs,
-                    destination_id,
-                    retry_count=max(
-                        [int(item.get('action_attempts') or 0) for item in active_jobs]
-                        + [transient_counts.get(item['id'], 0) for item in active_jobs]
-                    ),
-                    worker_id=worker_id,
-                )
-            else:
-                batch_job = active_jobs[0]
-                run_single_dispatch(
-                    fp_item_id=batch_job.get('fp_item_id'),
-                    destination_id=destination_id,
-                    item_override=batch_job.get('item_data'),
-                    raw_override=batch_job.get('raw_data'),
-                    retry_count=max(
-                        batch_job.get('action_attempts', 0),
-                        transient_counts.get(batch_job['id'], 0),
-                    ),
-                    job_id=batch_job['id'],
-                    worker_id=worker_id,
-                    worker_dispatch=True,
+            try:
+                if job.get('buffered'):
+                    run_buffered_dispatch_batch(
+                        active_jobs,
+                        destination_id,
+                        retry_count=max(
+                            [
+                                int(item.get('action_attempts') or 0)
+                                for item in active_jobs
+                            ] + [
+                                transient_counts.get(item['id'], 0)
+                                for item in active_jobs
+                            ]
+                        ),
+                        worker_id=worker_id,
+                    )
+                else:
+                    batch_job = active_jobs[0]
+                    run_single_dispatch(
+                        fp_item_id=batch_job.get('fp_item_id'),
+                        destination_id=destination_id,
+                        item_override=batch_job.get('item_data'),
+                        raw_override=batch_job.get('raw_data'),
+                        retry_count=max(
+                            batch_job.get('action_attempts', 0),
+                            transient_counts.get(batch_job['id'], 0),
+                        ),
+                        job_id=batch_job['id'],
+                        worker_id=worker_id,
+                        worker_dispatch=True,
+                    )
+            except DispatchDeferred as exc:
+                deferred = exc
+            except Exception as exc:
+                execution_error = exc
+                P.logger.exception(
+                    'Discord batch job failed: jobs="%s"',
+                    ' '.join(str(item['id']) for item in active_jobs),
                 )
 
-        for batch_job in batch_jobs:
-            if not _resume_discord_dispatch_job(batch_job, worker_id):
-                P.logger.warning(
-                    'Could not resume Discord job=%s; worker lease is no longer owned',
-                    batch_job['id'],
+        if deferred is None and execution_error is None:
+            # 마지막 허용 요청도 실패했을 수 있으므로 실행 직후 누적 횟수를 다시 확인한다.
+            for batch_job in active_jobs:
+                last_log, transient_count = _get_discord_dispatch_action_state(
+                    int(batch_job['id']), int(destination_id),
                 )
-    except DispatchDeferred as deferred:
-        for batch_job in batch_jobs:
-            try:
-                discord_deferred = DispatchDeferred(
-                    deferred.wait_seconds,
-                    deferred.destination_id,
-                    DISCORD_QUEUE_STAGE,
-                    action_attempts=deferred.action_attempts,
-                    reason=deferred.reason,
-                )
-                defer_dispatch_job(batch_job, worker_id, discord_deferred)
-            except Exception:
-                P.logger.exception(
-                    'Failed to defer Discord job=%s', batch_job['id'],
-                )
+                if (
+                    last_log is not None
+                    and is_retryable_response({
+                        'status': last_log.status,
+                        'status_code': last_log.status_code,
+                    })
+                    and transient_count > max_retries
+                ):
+                    exhausted_jobs.append(batch_job)
+                else:
+                    completed_jobs.append(batch_job)
+
+        _resume_discord_jobs(completed_jobs, worker_id)
+        _finish_discord_jobs(exhausted_jobs, worker_id)
+
+        if deferred is not None:
+            discord_deferred = DispatchDeferred(
+                deferred.wait_seconds,
+                deferred.destination_id,
+                DISCORD_QUEUE_STAGE,
+                action_attempts=deferred.action_attempts,
+                reason=deferred.reason,
+            )
+            for batch_job in active_jobs:
+                try:
+                    defer_dispatch_job(batch_job, worker_id, discord_deferred)
+                except Exception:
+                    P.logger.exception(
+                        'Failed to defer Discord job=%s', batch_job['id'],
+                    )
+        elif execution_error is not None:
+            _finish_discord_jobs(active_jobs, worker_id, error=execution_error)
     except Exception as exc:
         P.logger.exception(
             'Discord batch job failed: jobs="%s"',
             ' '.join(str(item['id']) for item in batch_jobs),
         )
-        for batch_job in batch_jobs:
-            try:
-                finish_dispatch_job(batch_job, worker_id, error=exc)
-            except Exception:
-                P.logger.exception(
-                    'Failed to update Discord job status: job_id=%s',
-                    batch_job['id'],
-                )
+        # 앞선 일부 작업이 이미 종료·재개되었더라도 소유권 조건으로 중복 갱신되지 않는다.
+        _finish_discord_jobs(batch_jobs, worker_id, error=exc)
     finally:
         heartbeat_stop.set()
         heartbeat.join(timeout=1)
