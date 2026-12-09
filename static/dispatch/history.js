@@ -866,8 +866,38 @@ $('body').on('click', '.event-action-retry-btn', function() {
     actionName + ' (이벤트 #' + payload.event_id + ')',
     '해당 그룹에 실행 중인 작업이 있으면 등록되지 않습니다.',
     function() {
-      globalSendCommandPage('dispatch_event_action_retry', JSON.stringify(payload), null, null, function(ret) {
-        if (ret.ret === 'success') load_logs(current_log_page);
+      button.prop('disabled', true);
+      $.ajax({
+        url: '/' + PACKAGE_NAME + '/ajax/' + MODULE_NAME + '/' + PAGE_NAME + '/command',
+        type: 'POST',
+        cache: false,
+        data: {
+          command: 'dispatch_event_action_retry',
+          arg1: JSON.stringify(payload),
+          arg2: null,
+          arg3: null
+        },
+        dataType: 'json',
+        success: function(ret) {
+          if (ret.msg != null) notify(ret.msg, ret.ret);
+          if (ret.modal != null) showModal(ret.modal, ret.title, false);
+          if (ret.json != null) showModal(ret.json, ret.title, true);
+
+          if (ret.ret === 'success') {
+            // 공통 명령 헬퍼의 ret.reload 처리로 페이지가 초기화되지 않도록
+            // 현재 상세 행만 다시 조회해 펼침 상태와 페이지 컨텍스트를 유지한다.
+            refresh_open_event_detail_status(payload.event_id);
+          } else {
+            button.prop('disabled', false);
+          }
+        },
+        error: function() {
+          button.prop('disabled', false);
+          notify(
+            '실행 동작 재실행 요청에 실패했습니다. 서버 연결 상태를 확인하세요.',
+            'danger'
+          );
+        }
       });
     }
   );
