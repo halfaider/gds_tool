@@ -3,7 +3,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, desc, or_, select
+from sqlalchemy import and_, delete, desc, or_, select
 
 from .setup import *
 from .dispatch.persistence.transaction import begin_write_transaction
@@ -150,16 +150,17 @@ class ModelFPItem(ModelBase):
         return job_table, log_table
 
     @classmethod
-    def _delete_dispatch_history(cls, event_ids: Any) -> None:
+    def _delete_dispatch_history(cls, event_ids: Any) -> tuple[int, int]:
         """이벤트 ID 서브쿼리에 연결된 Dispatch 로그와 작업을 함께 삭제한다."""
         job_table, log_table = cls._get_dispatch_history_tables()
         event_id_select = select(event_ids.c.id)
-        db.session.execute(
+        deleted_logs = db.session.execute(
             delete(log_table).where(log_table.c.fp_item_id.in_(event_id_select))
-        )
-        db.session.execute(
+        ).rowcount or 0
+        deleted_jobs = db.session.execute(
             delete(job_table).where(job_table.c.fp_item_id.in_(event_id_select))
-        )
+        ).rowcount or 0
+        return deleted_jobs, deleted_logs
 
     @classmethod
     def cleanup_orphaned_dispatch_history(cls) -> tuple[int, int]:
@@ -305,12 +306,83 @@ class ModelFPItem(ModelBase):
             return False
 
     @classmethod
+    def _delete_unlinked_dispatch_history(
+        cls, connection: Any, cutoff: datetime | None, event_ids: Any,
+    ) -> tuple[int, int, int]:
+        """보존 기간이 지난 독립 Job과 연결·고립 Log를 함께 정리한다."""
+        job_table, log_table = cls._get_dispatch_history_tables()
+        null_job_conditions = [job_table.c.fp_item_id.is_(None)]
+        if cutoff is not None:
+            null_job_conditions.append(job_table.c.created_time < cutoff)
+
+        # Core 테이블은 fp_item과 같은 바인드의 연결로 조회·잠금·삭제한다.
+        null_job_rows = connection.execute(
+            select(job_table.c.id, job_table.c.status)
+            .where(*null_job_conditions)
+            .order_by(job_table.c.id)
+            .with_for_update()
+        ).all()
+        running_null_count = sum(
+            status == 'RUNNING' for _job_id, status in null_job_rows
+        )
+        deletable_null_job_ids = select(job_table.c.id).where(
+            *null_job_conditions,
+            or_(
+                job_table.c.status.is_(None),
+                job_table.c.status != 'RUNNING',
+            ),
+        )
+
+        event_job_ids = select(job_table.c.id).where(
+            job_table.c.fp_item_id.in_(select(event_ids.c.id)),
+        )
+        deleted_job_ids = select(job_table.c.id).where(or_(
+            job_table.c.id.in_(deletable_null_job_ids),
+            job_table.c.id.in_(event_job_ids),
+        ))
+        parent_job_exists = select(job_table.c.id).where(
+            job_table.c.id == log_table.c.job_id,
+        ).exists()
+        standalone_log_filter = or_(
+            log_table.c.job_id.is_(None),
+            ~parent_job_exists,
+        )
+        if cutoff is not None:
+            standalone_log_filter = and_(
+                standalone_log_filter,
+                log_table.c.created_time < cutoff,
+            )
+
+        # Job에 속한 Log는 Job의 보존 여부를 따르고, 부모가 없는 Log만
+        # 자체 생성 시각으로 판단한다. 삭제 대상 Job의 Log는 생성 시각과 무관하게 삭제한다.
+        deleted_null_logs = connection.execute(
+            delete(log_table).where(
+                log_table.c.fp_item_id.is_(None),
+                or_(
+                    log_table.c.job_id.in_(deleted_job_ids),
+                    standalone_log_filter,
+                ),
+            )
+        ).rowcount or 0
+        deleted_null_jobs = connection.execute(
+            delete(job_table).where(
+                job_table.c.id.in_(deletable_null_job_ids),
+            )
+        ).rowcount or 0
+        return deleted_null_jobs, deleted_null_logs, running_null_count
+
+    @classmethod
     def delete_all(cls, day: Any = None) -> int:
-        """DB 탭의 이벤트 삭제 시 연결된 Dispatch 작업·로그도 함께 삭제한다."""
+        """기간에 해당하는 이벤트와 독립 Dispatch 이력을 실행 중 작업을 보호하며 삭제한다."""
         deleted_count = 0
+        deleted_jobs = 0
+        deleted_logs = 0
+        deleted_null_jobs = 0
+        deleted_null_logs = 0
         try:
             with F.app.app_context():
-                begin_write_transaction(db.session, cls)
+                connection = begin_write_transaction(db.session, cls)
+                cutoff = None
                 query = db.session.query(cls.id)
                 if day is not None and day not in (0, '0'):
                     cutoff = datetime.now() - timedelta(days=int(day))
@@ -327,11 +399,21 @@ class ModelFPItem(ModelBase):
                 )
                 running_count = query.filter(cls.id.in_(running_ids)).count()
                 query = query.filter(~cls.id.in_(running_ids))
-
                 deleted_count = query.count()
+                event_ids = query.subquery()
+
+                (
+                    deleted_null_jobs,
+                    deleted_null_logs,
+                    running_null_count,
+                ) = cls._delete_unlinked_dispatch_history(
+                    connection, cutoff, event_ids,
+                )
+
                 if deleted_count:
-                    event_ids = query.subquery()
-                    cls._delete_dispatch_history(event_ids)
+                    deleted_jobs, deleted_logs = cls._delete_dispatch_history(
+                        event_ids,
+                    )
                     db.session.execute(
                         delete(cls.__table__).where(
                             cls.__table__.c.id.in_(select(event_ids.c.id))
@@ -340,13 +422,24 @@ class ModelFPItem(ModelBase):
                     db.session.expire_all()
                 db.session.commit()
 
-                if running_count:
+                if running_count or running_null_count:
                     cls.P.logger.warning(
-                        'Skipped %s fp_item records with running Dispatch jobs during DB cleanup',
-                        running_count,
+                        'Skipped Dispatch records with running jobs during DB cleanup: '
+                        'fp_items=%s unlinked_jobs=%s',
+                        running_count, running_null_count,
+                    )
+                if (
+                    deleted_count or deleted_jobs or deleted_logs
+                    or deleted_null_jobs or deleted_null_logs
+                ):
+                    cls.P.logger.info(
+                        'GDS DB cleanup completed: fp_items=%s linked_jobs=%s '
+                        'linked_logs=%s unlinked_jobs=%s unlinked_logs=%s',
+                        deleted_count, deleted_jobs, deleted_logs,
+                        deleted_null_jobs, deleted_null_logs,
                     )
 
-            if deleted_count:
+            if deleted_count or deleted_null_jobs or deleted_null_logs:
                 try:
                     db_file = (
                         F.app.config['SQLALCHEMY_BINDS'][cls.P.package_name]
