@@ -14,32 +14,12 @@ from ..persistence.models import (
 from ...setup import F, P, db
 from .history_data import build_dispatch_event_data
 from ..persistence.history_query import build_dispatch_event_status_filters
-from .payload import parse_json_object
+from .payload import parse_json_object, parse_positive_integer_ids
 
 
 def _parse_event_ids(value: Any) -> list[int]:
-    """Socket 갱신 요청의 이벤트 ID를 중복 없이 제한된 크기로 정규화한다."""
-    if not isinstance(value, list):
-        return []
-
-    event_ids = []
-    seen = set()
-    for raw_id in value:
-        if isinstance(raw_id, bool):
-            continue
-        try:
-            event_id = int(raw_id)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if isinstance(raw_id, float) and not raw_id.is_integer():
-            continue
-        if event_id <= 0 or event_id in seen:
-            continue
-        seen.add(event_id)
-        event_ids.append(event_id)
-        if len(event_ids) >= 500:
-            break
-    return event_ids
+    """Socket 갱신 요청의 이벤트 ID를 중복 없이 500개까지 정규화한다."""
+    return parse_positive_integer_ids(value, limit=500)
 
 
 def _build_dispatch_log_query() -> Any:
@@ -85,15 +65,34 @@ def _apply_dispatch_log_filters(query: Any, filter_opt: dict[str, Any]) -> Any:
     return query
 
 
-def _load_dispatch_event_context(
+def _save_dispatch_log_settings(state: dict[str, str]) -> None:
+    """검색 상태 변경분을 한 트랜잭션으로 저장한다."""
+    model_setting = getattr(P, 'ModelSetting', None)
+    if model_setting is None:
+        return
+
+    session = F.db.session
+    stored_rows = session.query(model_setting).filter(
+        model_setting.key.in_(state),
+    ).with_for_update().all()
+    stored_by_key = {row.key: row for row in stored_rows}
+    changed = False
+    for key, value in state.items():
+        row = stored_by_key.get(key)
+        if row is None:
+            session.add(model_setting(key, value))
+            changed = True
+        elif row.value != value:
+            row.value = value
+            changed = True
+    if changed:
+        session.commit()
+
+
+def _load_dispatch_event_records(
     event_ids: list[int],
-) -> tuple[
-    dict[int, list[ModelFPDispatchJob]],
-    dict[int, list[ModelFPDispatchLog]],
-    dict[int, ModelFPDispatchGroup],
-    dict[int, list[ModelFPDestination]],
-]:
-    """이벤트 목록을 구성하는 연관 데이터를 배치 조회한다."""
+) -> tuple[list[ModelFPDispatchJob], list[ModelFPDispatchLog]]:
+    """요청한 이벤트 ID에 연결된 Job과 Log를 배치 조회한다."""
     jobs = []
     logs = []
     for offset in range(0, len(event_ids), 500):
@@ -108,18 +107,96 @@ def _load_dispatch_event_context(
                 ModelFPDispatchLog.fp_item_id.in_(event_id_chunk),
             ).order_by(ModelFPDispatchLog.id).all()
         )
+    return jobs, logs
 
-    groups_by_id = {
-        group.id: group
-        for group in db.session.query(ModelFPDispatchGroup).all()
+
+def _get_dispatch_context_ids(
+    jobs: list[ModelFPDispatchJob],
+    logs: list[ModelFPDispatchLog],
+) -> tuple[set[int], set[int], set[int]]:
+    """Job·Log가 참조하는 Destination과 Group ID를 수집한다."""
+    destination_ids = {
+        log_item.destination_id
+        for log_item in logs
+        if log_item.destination_id is not None
     }
+    fallback_group_ids = set()
+    group_ids = {
+        job.group_id for job in jobs if job.group_id is not None
+    }
+    for job in jobs:
+        raw_snapshot_ids = job.destination_ids
+        snapshot_ids = parse_positive_integer_ids(raw_snapshot_ids)
+        destination_ids.update(snapshot_ids)
+        if not raw_snapshot_ids and job.group_id is not None:
+            fallback_group_ids.add(job.group_id)
+        for destination_id in (
+            job.start_destination_id,
+            job.current_destination_id,
+        ):
+            if destination_id is not None:
+                destination_ids.add(destination_id)
+    return destination_ids, fallback_group_ids, group_ids
+
+
+def _load_dispatch_event_settings(
+    jobs: list[ModelFPDispatchJob],
+    logs: list[ModelFPDispatchLog],
+) -> tuple[
+    dict[int, ModelFPDispatchGroup],
+    dict[int, list[ModelFPDestination]],
+]:
+    """페이지의 실행 이력에서 참조하는 Group·Destination만 조회한다."""
+    destination_ids, fallback_group_ids, group_ids = (
+        _get_dispatch_context_ids(jobs, logs)
+    )
+    destination_filters = []
+    if destination_ids:
+        destination_filters.append(ModelFPDestination.id.in_(destination_ids))
+    if fallback_group_ids:
+        destination_filters.append(
+            ModelFPDestination.group_id.in_(fallback_group_ids)
+        )
+
+    destinations = []
+    if destination_filters:
+        destinations = db.session.query(ModelFPDestination).filter(
+            or_(*destination_filters),
+        ).order_by(
+            ModelFPDestination.group_id,
+            ModelFPDestination.sort_order,
+            ModelFPDestination.id,
+        ).all()
+
     destinations_by_group = {}
-    for destination in db.session.query(ModelFPDestination).order_by(
-        ModelFPDestination.group_id,
-        ModelFPDestination.sort_order,
-        ModelFPDestination.id,
-    ).all():
-        destinations_by_group.setdefault(destination.group_id, []).append(destination)
+    for destination in destinations:
+        destinations_by_group.setdefault(destination.group_id, []).append(
+            destination
+        )
+        group_ids.add(destination.group_id)
+
+    groups = []
+    if group_ids:
+        groups = db.session.query(ModelFPDispatchGroup).filter(
+            ModelFPDispatchGroup.id.in_(group_ids),
+        ).all()
+    groups_by_id = {group.id: group for group in groups}
+    return groups_by_id, destinations_by_group
+
+
+def _load_dispatch_event_context(
+    event_ids: list[int],
+) -> tuple[
+    dict[int, list[ModelFPDispatchJob]],
+    dict[int, list[ModelFPDispatchLog]],
+    dict[int, ModelFPDispatchGroup],
+    dict[int, list[ModelFPDestination]],
+]:
+    """페이지 이벤트가 참조하는 Job·Log·설정 데이터만 배치 조회한다."""
+    jobs, logs = _load_dispatch_event_records(event_ids)
+    groups_by_id, destinations_by_group = _load_dispatch_event_settings(
+        jobs, logs,
+    )
 
     jobs_by_event = {}
     logs_by_event = {}
@@ -279,7 +356,12 @@ class DispatchHistoryHandlerMixin:
     ) -> dict[str, Any] | None:
         """사용자가 요청한 필터 기준으로 실행 이력 목록을 새로 조회한다."""
         page = max(1, int(arg1 or 1))
-        per_page = min(100, max(10, int(arg2 or 10)))
+        requested_per_page = int(arg2 or 10)
+        per_page = (
+            requested_per_page
+            if requested_per_page in (10, 20, 50, 100)
+            else 10
+        )
         try:
             filter_opt = parse_json_object(
                 arg3, label='GDS 변경 이력 조회 필터',
@@ -287,7 +369,31 @@ class DispatchHistoryHandlerMixin:
         except ValueError as exc:
             return {'ret': 'warning', 'msg': str(exc)}
 
-        order = filter_opt.get('order', 'desc')
+        order = str(filter_opt.get('order') or 'desc').lower()
+        if order not in ('asc', 'desc'):
+            order = 'desc'
+        status = str(filter_opt.get('status') or 'all')
+        status = 'all' if status.lower() == 'all' else status.upper()
+        if status not in (
+            'all', 'PENDING', 'RUNNING', 'SUCCESS', 'PARTIAL', 'FAILED',
+        ):
+            status = 'all'
+        mode = str(filter_opt.get('mode') or 'all').upper()
+        if mode not in ('ALL', 'VOD', 'MOVIE', 'AV', 'USER'):
+            mode = 'ALL'
+        scan_mode = str(filter_opt.get('scan_mode') or 'all').upper()
+        if scan_mode not in (
+            'ALL', 'ADD', 'REMOVE_FILE', 'REMOVE_FOLDER', 'REFRESH',
+        ):
+            scan_mode = 'ALL'
+        search = str(filter_opt.get('search') or '').strip()[:256]
+        filter_opt = {
+            'order': order,
+            'status': status,
+            'mode': 'all' if mode == 'ALL' else mode,
+            'scan_mode': 'all' if scan_mode == 'ALL' else scan_mode,
+            'search': search,
+        }
         ordering = (
             (desc(ModelFPItem.id),)
             if order == 'desc'
@@ -305,8 +411,27 @@ class DispatchHistoryHandlerMixin:
             ).all()
             page_items = _build_dispatch_event_rows(item_rows)
 
-            if page != max(1, int(arg1 or 1)):
-                P.ModelSetting.set('fp_dispatch_log_page', str(page))
+            state = {
+                'fp_dispatch_log_page': str(page),
+                'fp_dispatch_log_per_page': str(per_page),
+                'fp_dispatch_log_order': order,
+                'fp_dispatch_log_status': status,
+                'fp_dispatch_log_mode': filter_opt['mode'],
+                'fp_dispatch_log_scan_mode': filter_opt['scan_mode'],
+                'fp_dispatch_log_search': search,
+            }
+            try:
+                _save_dispatch_log_settings(state)
+            except Exception:
+                try:
+                    F.db.session.rollback()
+                except Exception:
+                    P.logger.exception(
+                        'Dispatch 실행 이력 검색 상태 저장 실패 후 rollback에 실패했습니다.'
+                    )
+                P.logger.exception(
+                    'Dispatch 실행 이력 검색 상태 저장에 실패했습니다.'
+                )
 
         return {
             'ret': 'success',

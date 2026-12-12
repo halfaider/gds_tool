@@ -19,6 +19,7 @@ from ..domain.status import (
     count_action_statuses,
     is_failed_action_status,
 )
+from .payload import parse_integer, parse_positive_integer_ids
 
 
 def _serialize_dispatch_log(log_item: ModelFPDispatchLog) -> dict[str, Any]:
@@ -38,6 +39,53 @@ def _serialize_dispatch_log(log_item: ModelFPDispatchLog) -> dict[str, Any]:
     ):
         data['response_data'] = None
     return data
+
+
+def _get_job_destination_ids(
+    job: ModelFPDispatchJob,
+    destinations_by_group: dict[int, list[ModelFPDestination]],
+    snapshot_ids: list[int] | None = None,
+) -> list[int]:
+    """Job 스냅샷 또는 기존 그룹 설정에서 실행 동작을 복원한다."""
+    destination_ids = (
+        snapshot_ids
+        if snapshot_ids is not None
+        else parse_positive_integer_ids(
+            getattr(job, 'destination_ids', None),
+        )
+    )
+
+    if not getattr(job, 'destination_ids', None):
+        return [
+            step.id
+            for step in destinations_by_group.get(job.group_id, [])
+        ]
+    if not destination_ids:
+        return []
+
+    raw_orders = getattr(job, 'destination_orders', None)
+    if not isinstance(raw_orders, dict) or not raw_orders:
+        return destination_ids
+
+    order_by_id = {}
+    for raw_id, raw_order in raw_orders.items():
+        destination_id = parse_integer(raw_id)
+        order = parse_integer(raw_order)
+        if destination_id is None or destination_id <= 0 or order is None:
+            continue
+        order_by_id[destination_id] = order
+
+    positions = {
+        destination_id: index
+        for index, destination_id in enumerate(destination_ids)
+    }
+    return sorted(
+        destination_ids,
+        key=lambda destination_id: (
+            order_by_id.get(destination_id, positions[destination_id]),
+            positions[destination_id],
+        ),
+    )
 
 
 def build_dispatch_event_data(
@@ -82,18 +130,17 @@ def build_dispatch_event_data(
     latest_job_statuses = [
         (job.status, job.execution_stage)
         for job in status_jobs_by_id.values()
+        if job.group_id in groups_by_id
     ]
 
     for job in ordered_jobs:
         group = groups_by_id.get(job.group_id)
-        if job.destination_ids:
-            all_group_steps = [
-                all_destinations_by_id[destination_id]
-                for destination_id in job.destination_ids
-                if destination_id in all_destinations_by_id
-            ]
-        else:
-            all_group_steps = destinations_by_group.get(job.group_id, [])
+        snapshot_destination_ids = parse_positive_integer_ids(
+            getattr(job, 'destination_ids', None),
+        )
+        group_destination_ids = _get_job_destination_ids(
+            job, destinations_by_group, snapshot_destination_ids,
+        )
         job_logs = sorted(
             logs_by_job.get(job.id, []),
             key=lambda row: (row.created_time or datetime.min, row.id),
@@ -104,41 +151,48 @@ def build_dispatch_event_data(
 
         if job.start_destination_id is not None:
             start_index = next((
-                index for index, step in enumerate(all_group_steps)
-                if step.id == job.start_destination_id
+                index for index, destination_id in enumerate(group_destination_ids)
+                if destination_id == job.start_destination_id
             ), None)
             if start_index is not None:
-                group_steps = [
-                    step for index, step in enumerate(all_group_steps[start_index:], start=start_index)
+                group_step_ids = [
+                    destination_id
+                    for index, destination_id in enumerate(
+                        group_destination_ids[start_index:],
+                        start=start_index,
+                    )
                     if (
                         index == start_index
-                        or step.enabled
-                        or step.id in logs_by_destination
-                        or step.id in (job.destination_ids or [])
+                        or destination_id not in all_destinations_by_id
+                        or all_destinations_by_id[destination_id].enabled
+                        or destination_id in logs_by_destination
+                        or destination_id in snapshot_destination_ids
                     )
                 ]
             else:
-                group_steps = [
-                    step for step in all_group_steps
-                    if step.id in logs_by_destination
+                group_step_ids = [
+                    destination_id
+                    for destination_id in group_destination_ids
+                    if destination_id in logs_by_destination
                 ]
         else:
-            # 현재 비활성화된 동작이라도 이 작업에서 실행한 로그가 있으면 이력에 표시한다.
-            group_steps = [
-
-
-                step for step in all_group_steps
+            # 삭제된 동작도 Job의 실행 계획에 포함되어 있었다면 이력에 표시한다.
+            group_step_ids = [
+                destination_id
+                for destination_id in group_destination_ids
                 if (
-                    step.enabled
-                    or step.id in logs_by_destination
-                    or step.id == job.current_destination_id
-                    or step.id in (job.destination_ids or [])
+                    destination_id not in all_destinations_by_id
+                    or all_destinations_by_id[destination_id].enabled
+                    or destination_id in logs_by_destination
+                    or destination_id == job.current_destination_id
+                    or destination_id in snapshot_destination_ids
                 )
             ]
 
         actions = []
-        for step in group_steps:
-            step_logs = logs_by_destination.get(step.id, [])
+        for destination_id in group_step_ids:
+            step = all_destinations_by_id.get(destination_id)
+            step_logs = logs_by_destination.get(destination_id, [])
             status = step_logs[-1].status or 'ERROR' if step_logs else 'NOT_RUN'
             details = (
                 [_serialize_dispatch_log(row) for row in step_logs]
@@ -158,14 +212,14 @@ def build_dispatch_event_data(
             )
             is_active_parallel_step = (
                 parallel_order is not None
-                and (job.destination_orders or {}).get(str(step.id)) == parallel_order
+                and (job.destination_orders or {}).get(str(destination_id)) == parallel_order
                 and (not step_logs or parallel_retry_pending)
             )
             if is_active_parallel_step and job.status == 'RUNNING':
                 status = 'RUNNING'
             elif is_active_parallel_step and job.status == 'PENDING':
                 status = 'PENDING'
-            elif job.current_destination_id == step.id:
+            elif job.current_destination_id == destination_id:
                 if job.status == 'RUNNING':
                     status = 'RUNNING'
                 elif job.status == 'PENDING':
@@ -175,7 +229,7 @@ def build_dispatch_event_data(
                 status = 'PENDING'
             retry_state = None
             if (
-                job.current_destination_id == step.id
+                job.current_destination_id == destination_id
                 and int(job.action_attempts or 0) > 0
             ):
                 if job.status == 'PENDING':
@@ -183,26 +237,40 @@ def build_dispatch_event_data(
                 elif job.status == 'RUNNING':
                     retry_state = 'RUNNING'
 
-            latest_action_statuses[(job.group_id, step.id)] = status
+            if group is not None:
+                latest_action_statuses[(job.group_id, destination_id)] = status
+            logged_name = next(
+                (
+                    getattr(log_item, 'destination_name', None)
+                    for log_item in reversed(step_logs)
+                    if getattr(log_item, 'destination_name', None)
+                ),
+                None,
+            )
             actions.append({
-                'destination_id': step.id,
-                'destination_name': step.name,
+                'destination_id': destination_id,
+                'destination_name': (
+                    step.name if step is not None
+                    else logged_name or f'동작 #{destination_id}'
+                ),
                 'server_type': (
                     step.profile.server_type
-                    if getattr(step, 'profile', None)
+                    if step is not None and getattr(step, 'profile', None)
                     else getattr(step, 'server_type', None)
+                    if step is not None else None
                 ),
                 'status': status,
                 'retry_state': retry_state,
                 'details': details,
             })
 
-        known_destination_ids = {step.id for step in all_group_steps}
+        known_destination_ids = set(group_step_ids)
         for log_item in job_logs:
             if log_item.destination_id in known_destination_ids:
                 continue
             status = log_item.status or 'ERROR'
-            latest_action_statuses[(job.group_id, log_item.destination_id)] = status
+            if group is not None:
+                latest_action_statuses[(job.group_id, log_item.destination_id)] = status
             actions.append({
                 'destination_id': log_item.destination_id,
                 'destination_name': log_item.destination_name or f'동작 #{log_item.destination_id}',
@@ -274,7 +342,7 @@ def build_dispatch_event_data(
             latest_log = destination_logs[-1]
             status = latest_log.status or 'ERROR'
             legacy_key = (group_id, destination_id)
-            if legacy_key not in latest_action_statuses:
+            if group is not None and legacy_key not in latest_action_statuses:
                 latest_action_statuses[legacy_key] = status
             actions.append({
                 'destination_id': destination_id,

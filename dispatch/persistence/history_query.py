@@ -7,6 +7,7 @@ from sqlalchemy.orm import aliased
 
 from .models import (
     ModelFPDestination,
+    ModelFPDispatchGroup,
     ModelFPDispatchJob,
     ModelFPDispatchLog,
 )
@@ -81,14 +82,22 @@ def build_dispatch_event_status_filters(
     legacy_job = aliased(ModelFPDispatchJob)
     legacy_job_log = aliased(ModelFPDispatchLog)
     legacy_job_destination = aliased(ModelFPDestination)
+    active_job_group = aliased(ModelFPDispatchGroup)
+    active_log_job_group = aliased(ModelFPDispatchGroup)
+    active_legacy_group = aliased(ModelFPDispatchGroup)
 
+    active_job_group_exists = session.query(active_job_group.id).filter(
+        active_job_group.id == job.group_id,
+    ).correlate(job).exists()
     has_running = session.query(job.id).filter(
         job.fp_item_id == item_model.id,
         job.status == 'RUNNING',
+        active_job_group_exists,
     ).correlate(item_model).exists()
     has_pending_job = session.query(job.id).filter(
         job.fp_item_id == item_model.id,
         job.status == 'PENDING',
+        active_job_group_exists,
     ).correlate(item_model).exists()
     # 같은 그룹의 더 최신 작업이 있으면 이전 작업의 실패 상태는 현재 상태에서 제외한다.
     newer_group_job_exists = session.query(newer_event_job.id).filter(
@@ -99,6 +108,7 @@ def build_dispatch_event_status_filters(
     has_failed_job = session.query(job.id).filter(
         job.fp_item_id == item_model.id,
         job.status == 'FAILED',
+        active_job_group_exists,
         ~newer_group_job_exists,
     ).correlate(item_model).exists()
     has_jobs = session.query(job.id).filter(
@@ -117,6 +127,23 @@ def build_dispatch_event_status_filters(
         newer_log_job.id == newer_log.job_id,
         newer_log_job.fp_item_id == newer_log.fp_item_id,
     ).correlate(newer_log).exists()
+    source_job_group_id = session.query(source_job.group_id).filter(
+        source_job.id == log.job_id,
+        source_job.fp_item_id == log.fp_item_id,
+    ).correlate(log).scalar_subquery()
+    source_job_group_exists = session.query(active_log_job_group.id).filter(
+        active_log_job_group.id == source_job_group_id,
+    ).correlate(log).exists()
+    legacy_group_id = session.query(legacy_destination.group_id).filter(
+        legacy_destination.id == log.destination_id,
+    ).correlate(log).scalar_subquery()
+    legacy_group_exists = session.query(active_legacy_group.id).filter(
+        active_legacy_group.id == legacy_group_id,
+    ).correlate(log).exists()
+    active_log_group_scope = or_(
+        and_(source_job_exists, source_job_group_exists),
+        and_(~source_job_exists, legacy_group_exists),
+    )
     same_log_scope = or_(
         and_(
             source_job_exists,
@@ -154,10 +181,6 @@ def build_dispatch_event_status_filters(
     ).correlate(item_model)
 
     # 후속 작업이 같은 동작을 포함하면 이전 실행 로그는 현재 상태에서 제외한다.
-    source_job_group_id = session.query(source_job.group_id).filter(
-        source_job.id == log.job_id,
-        source_job.fp_item_id == log.fp_item_id,
-    ).correlate(log).scalar_subquery()
     newer_job_for_action = session.query(newer_job.id).filter(
         newer_job.fp_item_id == log.fp_item_id,
         newer_job.group_id == source_job_group_id,
@@ -172,9 +195,6 @@ def build_dispatch_event_status_filters(
         ),
     ).correlate(log).exists()
 
-    legacy_group_id = session.query(legacy_destination.group_id).filter(
-        legacy_destination.id == log.destination_id,
-    ).correlate(log).scalar_subquery()
     legacy_job_for_action = session.query(legacy_job.id).filter(
         legacy_job.fp_item_id == log.fp_item_id,
         legacy_job.group_id == legacy_group_id,
@@ -199,7 +219,10 @@ def build_dispatch_event_status_filters(
             ~legacy_job_for_action,
         ),
     )
-    current_logs = latest_logs.filter(current_action_log)
+    current_logs = latest_logs.filter(
+        current_action_log,
+        active_log_group_scope,
+    )
     has_failed_log = current_logs.filter(or_(
         log.status.is_(None),
         log.status.notin_(NON_FAILURE_ACTION_STATUSES),

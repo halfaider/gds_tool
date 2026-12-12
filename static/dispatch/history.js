@@ -5,6 +5,7 @@
   'use strict';
 
   var state = history.state;
+  var pendingListRequest = null;
 
   function getFilterState(page) {
     return {
@@ -86,6 +87,22 @@
     };
   }
 
+  function finishListRequest() {
+    if (pendingListRequest) {
+      var nextRequest = pendingListRequest;
+      pendingListRequest = null;
+      requestLogList(
+        nextRequest.requestId,
+        nextRequest.page,
+        nextRequest.filterState,
+        nextRequest.filterOptions,
+        nextRequest.complete
+      );
+      return;
+    }
+    state.listRequestInProgress = false;
+  }
+
   function requestLogList(requestId, page, filterState, filterOptions, complete) {
     var perPage = parseInt(filterState.per_page || '10', 10);
     history.request(
@@ -93,60 +110,38 @@
       [page, perPage, JSON.stringify(filterOptions)],
       {
         success: function(ret) {
-          if (requestId !== state.listRequestId) {
+          try {
+            if (requestId !== state.listRequestId) {
+              complete(false);
+              return;
+            }
+            if (ret.ret !== 'success') {
+              complete(false);
+              return;
+            }
+            state.items = ret.list || [];
+            state.page = parseInt(ret.page || page, 10);
+            state.totalPages = Math.max(
+              1,
+              parseInt(ret.total_pages || Math.ceil((ret.total || 0) / perPage), 10)
+            );
+            history.view.renderLogTable(state.items, state.selectedEventIds);
+            updateSelectionUI();
+            updatePagination(ret.total || 0, state.page, state.totalPages);
             complete(false);
-            return;
+          } finally {
+            finishListRequest();
           }
-          state.listRequestInProgress = false;
-          if (ret.ret !== 'success') {
-            complete(false);
-            return;
-          }
-          state.items = ret.list || [];
-          state.page = parseInt(ret.page || page, 10);
-          state.totalPages = Math.max(
-            1,
-            parseInt(ret.total_pages || Math.ceil((ret.total || 0) / perPage), 10)
-          );
-          history.view.renderLogTable(state.items, state.selectedEventIds);
-          updateSelectionUI();
-          updatePagination(ret.total || 0, state.page, state.totalPages);
-          complete(false);
         },
         error: function() {
-          if (requestId === state.listRequestId) {
-            state.listRequestInProgress = false;
-          }
-          notify('배포 실행 이력 목록을 불러오지 못했습니다.', 'danger');
-          complete(false);
-        }
-      }
-    );
-  }
-
-  function saveListState(requestId, filterState, onSaved, complete) {
-    history.request(
-      'dispatch_log_state',
-      ['save', JSON.stringify(filterState)],
-      {
-        success: function(ret) {
-          if (requestId !== state.listRequestId) {
+          try {
+            if (requestId === state.listRequestId) {
+              notify('배포 실행 이력 목록을 불러오지 못했습니다.', 'danger');
+            }
             complete(false);
-            return;
+          } finally {
+            finishListRequest();
           }
-          if (ret.ret !== 'success') {
-            state.listRequestInProgress = false;
-            complete(false);
-            return;
-          }
-          onSaved();
-        },
-        error: function() {
-          if (requestId === state.listRequestId) {
-            state.listRequestInProgress = false;
-          }
-          notify('배포 실행 이력 설정을 저장하지 못했습니다.', 'danger');
-          complete(false);
         }
       }
     );
@@ -164,13 +159,27 @@
     var filterState = getFilterState(state.page);
     var filterOptions = buildListFilterOptions(filterState);
     var complete = createLoadCompletion(options);
-    state.listRequestInProgress = true;
-    var fetchList = function() {
-      requestLogList(
-        requestId, state.page, filterState, filterOptions, complete
-      );
+    var request = {
+      requestId: requestId,
+      page: state.page,
+      filterState: filterState,
+      filterOptions: filterOptions,
+      complete: complete
     };
-    saveListState(requestId, filterState, fetchList, complete);
+    if (state.listRequestInProgress) {
+      if (pendingListRequest) pendingListRequest.complete(false);
+      pendingListRequest = request;
+      return;
+    }
+
+    state.listRequestInProgress = true;
+    requestLogList(
+      request.requestId,
+      request.page,
+      request.filterState,
+      request.filterOptions,
+      request.complete
+    );
   };
 
   history.refreshLogs = function(updatedIds, newItemIds, onComplete) {

@@ -66,6 +66,16 @@ function render_server_profile_table() {
   $('#server_profile_list_tbody').html(html);
 }
 
+function initialize_group_toggles() {
+  var toggles = $('#destination_list_tbody .group-toggle-chk');
+  toggles.each(function() {
+    var toggle = $(this);
+    if (!toggle.parent().hasClass('toggle')) {
+      toggle.bootstrapToggle();
+    }
+  });
+}
+
 function render_destination_table() {
   var html = '';
   if (!groups_cache.length) {
@@ -117,8 +127,14 @@ function render_destination_table() {
     });
   }
   $('#destination_list_tbody').html(html);
-  $('#destination_list_tbody .group-toggle-chk').bootstrapToggle();
+  if ($('#groups').hasClass('active')) {
+    initialize_group_toggles();
+  }
 }
+
+$('#tab_groups').on('shown.bs.tab', function() {
+  initialize_group_toggles();
+});
 
 // -----------------------------------------------------------------------------
 // 그룹 조건 편집
