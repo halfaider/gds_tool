@@ -42,7 +42,6 @@ KNOWN_FILE_EXTENSIONS = frozenset({
     '.yaml', '.yml', '.json', '.nfo',
 })
 METADATA_FILE_EXTENSIONS = frozenset({'.yaml', '.yml', '.json', '.nfo'})
-METADATA_REFRESH_SCAN_MODES = frozenset({'ADD', 'REFRESH'})
 
 
 def _normalize_path(path: str) -> tuple[Any, str]:
@@ -63,15 +62,6 @@ def _is_metadata_remove_file(item: dict[str, Any], path: str) -> bool:
     """메타데이터 파일의 REMOVE_FILE 이벤트인지 확인한다."""
     scan_mode = str(item.get('scan_mode') or 'ADD').upper()
     return scan_mode == 'REMOVE_FILE' and _is_metadata_file(path)
-
-
-def _requires_forced_metadata_refresh(item: dict[str, Any], path: str) -> bool:
-    """메타데이터 파일 ADD 또는 REFRESH 이벤트의 강제 갱신 여부를 반환한다."""
-    scan_mode = str(item.get('scan_mode') or 'ADD').upper()
-    return (
-        scan_mode in METADATA_REFRESH_SCAN_MODES
-        and _is_metadata_file(path)
-    )
 
 
 def _make_skipped_log(
@@ -209,13 +199,12 @@ class PlexDispatcher(BaseDispatcher):
 
     def _build_refresh_request(
         self, base_url: str, section: dict[str, Any], scan_path: str,
-        force: bool,
     ) -> tuple[str, dict[str, Any]]:
-        """Plex 라이브러리 스캔 요청을 구성한다."""
+        """Plex 일반 부분 스캔 요청을 구성한다."""
         request_url = join_url(
             base_url, f"/library/sections/{section['section_id']}/refresh",
         )
-        return request_url, {'path': scan_path, 'force': int(force)}
+        return request_url, {'path': scan_path, 'force': 0}
 
     def execute(
         self, destination: dict[str, Any], item: dict[str, Any],
@@ -252,12 +241,6 @@ class PlexDispatcher(BaseDispatcher):
                         local_path,
                     )
             scan_path = _get_scan_path(local_path, is_batch, is_folder)
-            force_refresh = (
-                item.get('_dispatch_force') is True
-                if is_batch
-                else _requires_forced_metadata_refresh(item, local_path)
-            )
-
             base_url, timeout, headers = self._connection(destination)
             base_headers = dict(headers)
             timeout = max(1, min(300, int(destination.get('timeout') or default_timeout or timeout)))
@@ -282,7 +265,7 @@ class PlexDispatcher(BaseDispatcher):
             )
             method = 'POST'
             request_url, params = self._build_refresh_request(
-                base_url, section, scan_path, force_refresh,
+                base_url, section, scan_path,
             )
             scan_request = prepare_step_request(
                 destination, 'refresh', item, raw,
@@ -347,7 +330,6 @@ class PlexDispatcher(BaseDispatcher):
 
         batch_events = list(events)
         actionable_events = []
-        force_refresh = False
         for event in events:
             event_item = event.get('item_data') or {}
             event_raw = event.get('raw_data') or {}
@@ -362,12 +344,6 @@ class PlexDispatcher(BaseDispatcher):
             ):
                 continue
             actionable_events.append(event)
-            if (
-                not event_context.get('path_error')
-                and event_path
-                and _requires_forced_metadata_refresh(event_item, event_path)
-            ):
-                force_refresh = True
 
         if not actionable_events:
             started_at = time.monotonic()
@@ -381,13 +357,7 @@ class PlexDispatcher(BaseDispatcher):
                 for event in events
             ]
 
-        last_event = dict(actionable_events[-1])
-        last_item = dict(last_event.get('item_data') or {})
-        last_item['_dispatch_force'] = force_refresh
-        batch_events[-1] = {
-            **last_event,
-            'item_data': last_item,
-        }
+        batch_events[-1] = dict(actionable_events[-1])
         return self._execute_parent_folder_batch(
             destination, batch_events, default_timeout,
         )
@@ -421,7 +391,6 @@ class PlexDispatcher(BaseDispatcher):
         )
         scan_url, scan_params = self._build_refresh_request(
             base_url, {'section_id': '{section_id}'}, scan_path,
-            _requires_forced_metadata_refresh(item, local_path),
         )
         scan_request = prepare_step_request(
             destination, 'refresh', item, raw,
