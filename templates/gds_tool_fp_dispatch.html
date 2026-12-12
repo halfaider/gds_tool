@@ -7,15 +7,17 @@
 {% block content %}
 
 {% macro dispatch_log_pagination_controls() %}
-<button type="button" class="btn btn-sm btn-primary log-prev-btn">이전</button>
-<div class="input-group input-group-sm mx-2 dispatch-page-input-group">
-  <input type="number" class="form-control log-page-input" min="1" max="1" value="1" aria-label="현재 페이지">
-  <div class="input-group-append">
-    <span class="input-group-text log-total-pages">/ 1</span>
-    <button type="button" class="btn btn-outline-secondary log-page-go-btn">이동</button>
+<div class="d-flex align-items-center flex-nowrap">
+  <button type="button" class="btn btn-sm btn-primary log-prev-btn">이전</button>
+  <div class="input-group input-group-sm mx-2 dispatch-page-input-group">
+    <input type="number" class="form-control log-page-input" min="1" max="1" value="1" aria-label="현재 페이지">
+    <div class="input-group-append">
+      <span class="input-group-text log-total-pages">/ 1</span>
+      <button type="button" class="btn btn-outline-secondary log-page-go-btn">이동</button>
+    </div>
   </div>
+  <button type="button" class="btn btn-sm btn-primary log-next-btn">다음</button>
 </div>
-<button type="button" class="btn btn-sm btn-primary log-next-btn">다음</button>
 {% endmacro %}
 
 <nav>
@@ -128,13 +130,14 @@
 </form>
 
 <div class="d-flex justify-content-end align-items-center mb-2">
-  <div class="d-flex align-items-center">
+  <div class="d-flex align-items-center flex-wrap">
     <small id="dispatch_log_live_status" class="text-muted mr-2" aria-live="polite"></small>
     <div class="d-flex align-items-center mr-2">
       <input type="checkbox" id="dispatch_log_live_refresh" data-size="xs" checked>
     </div>
     <button type="button" id="dispatch_log_collapse_all_btn" class="btn btn-sm btn-outline-info mr-2">상세 접기</button>
     <button type="button" id="dispatch_log_bulk_retry_btn" class="btn btn-sm btn-outline-warning mr-2 dispatch-history-action" disabled>선택 재실행</button>
+    <button type="button" id="dispatch_log_bulk_failed_retry_btn" class="btn btn-sm btn-outline-warning mr-2 dispatch-history-action" disabled>실패 재실행</button>
     {{ dispatch_log_pagination_controls() }}
   </div>
 </div>

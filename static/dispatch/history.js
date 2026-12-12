@@ -46,7 +46,7 @@
       .prop('indeterminate', selectedCount > 0 && !allSelected)
       .prop('disabled', state.bulkRetryInProgress);
     $('#dispatch_log_selected_count').text(selectedCount + '개 선택');
-    $('#dispatch_log_bulk_retry_btn').prop(
+    $('#dispatch_log_bulk_retry_btn, #dispatch_log_bulk_failed_retry_btn').prop(
       'disabled',
       selectedCount === 0 || state.bulkRetryInProgress
     );
@@ -368,7 +368,7 @@
     );
   }
 
-  function runBulkRetry() {
+  function runSelectedBulkRetry(options) {
     var eventIds = state.items
       .filter(function(item) {
         return !!state.selectedEventIds[String(item.id)];
@@ -384,15 +384,15 @@
     if (eventIds.length > 10) target += ' 외 ' + (eventIds.length - 10) + '개';
 
     open_action_confirm(
-      '선택 이벤트 일괄 재실행 확인',
-      '선택한 GDS 변경 이벤트의 배포 그룹을 현재 설정 기준으로 다시 실행하시겠습니까?',
+      options.title,
+      options.question,
       target,
-      '실행 중이거나 활성 배포 그룹이 없는 이벤트는 건너뛰며, 등록된 작업은 기존 Worker가 처리합니다.',
+      options.description,
       function() {
         state.bulkRetryInProgress = true;
         updateSelectionUI();
         submitRetry(
-          'dispatch_event_retry_bulk',
+          options.command,
           [JSON.stringify({event_ids: eventIds})],
           eventIds,
           {
@@ -404,11 +404,31 @@
               state.bulkRetryInProgress = false;
               updateSelectionUI();
             },
-            errorMessage: '일괄 재실행 요청에 실패했습니다. 서버 연결 상태를 확인하세요.'
+            errorMessage: options.errorMessage
           }
         );
       }
     );
+  }
+
+  function runBulkRetry() {
+    runSelectedBulkRetry({
+      title: '선택 이벤트 일괄 재실행 확인',
+      question: '선택한 GDS 변경 이벤트의 배포 그룹을 현재 설정 기준으로 다시 실행하시겠습니까?',
+      description: '실행 중이거나 활성 배포 그룹이 없는 이벤트는 건너뛰며, 등록된 작업은 기존 Worker가 처리합니다.',
+      command: 'dispatch_event_retry_bulk',
+      errorMessage: '일괄 재실행 요청에 실패했습니다. 서버 연결 상태를 확인하세요.'
+    });
+  }
+
+  function runBulkFailedRetry() {
+    runSelectedBulkRetry({
+      title: '선택 실패 재실행 확인',
+      question: '선택한 이벤트에서 현재 실패한 실행 동작만 다시 실행하시겠습니까?',
+      description: '성공하거나 실행하지 않은 동작은 제외합니다. 현재 활성 그룹·실행 동작 조건에 맞지 않거나 대기 또는 실행 중인 그룹은 건너뜁니다.',
+      command: 'dispatch_event_retry_failed_bulk',
+      errorMessage: '실패 동작 재실행 요청에 실패했습니다. 서버 연결 상태를 확인하세요.'
+    });
   }
 
   function bindSelectionEvents() {
@@ -454,6 +474,7 @@
 
   function bindRetryEvents() {
     $('#dispatch_log_bulk_retry_btn').on('click', runBulkRetry);
+    $('#dispatch_log_bulk_failed_retry_btn').on('click', runBulkFailedRetry);
     $('body').on('click', '.event-retry-btn', function() {
       runEventRetry($(this));
     });

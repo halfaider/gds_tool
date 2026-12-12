@@ -133,7 +133,11 @@
   white-space: nowrap;
 }
 
-.dispatch-page-input-group { width: 140px; }
+.dispatch-page-input-group {
+  flex: 0 0 140px;
+  width: 140px;
+  max-width: 140px;
+}
 .dispatch-log-table { width: 100%; table-layout: auto; }
 .dispatch-auto-width { width: auto; }
 .dispatch-order-input { width: 72px; display: inline-block; }

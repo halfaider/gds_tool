@@ -17,6 +17,7 @@ from ..domain.status import (
     classify_event_status,
     classify_group_status,
     count_action_statuses,
+    is_failed_action_status,
 )
 
 
@@ -321,4 +322,39 @@ def build_dispatch_event_data(
         'gds_path': item.gds_path or '',
         'counts': counts,
         'groups': group_results,
+    }
+
+
+def get_latest_failed_destination_ids(
+    event_data: dict[str, Any],
+) -> dict[int, list[int]]:
+    """상세 화면과 동일한 최신 상태 판정으로 실패한 Destination ID를 반환한다."""
+    latest_statuses = {}
+    for group_data in event_data.get('groups') or []:
+        group_id = group_data.get('group_id')
+        if group_id is None or int(group_id) <= 0:
+            continue
+
+        is_legacy_group = group_data.get('job_id') is None
+        for action in group_data.get('actions') or []:
+            destination_id = action.get('destination_id')
+            if destination_id is None:
+                continue
+            key = (int(group_id), int(destination_id))
+            status = str(action.get('status') or 'ERROR').upper()
+            if is_legacy_group:
+                # Job 연결이 없는 과거 로그는 Job 기반 최신 상태가 있을 때 덮어쓰지 않는다.
+                latest_statuses.setdefault(key, status)
+            else:
+                # 상세 데이터는 Job ID 오름차순이므로 뒤에 나온 Job 상태가 현재 결과다.
+                latest_statuses[key] = status
+
+    failed_by_group = {}
+    for (group_id, destination_id), status in latest_statuses.items():
+        if is_failed_action_status(status):
+            failed_by_group.setdefault(group_id, []).append(destination_id)
+
+    return {
+        group_id: sorted(destination_ids)
+        for group_id, destination_ids in failed_by_group.items()
     }

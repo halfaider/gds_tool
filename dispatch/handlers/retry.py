@@ -6,6 +6,7 @@ from typing import Any
 from ...model import ModelFPItem
 from ..persistence.models import (
     ModelFPDestination,
+    ModelFPDispatchGroup,
     ModelFPDispatchJob,
     ModelFPDispatchLog,
 )
@@ -15,6 +16,10 @@ from ..core.events import notify_dispatch_log_updated
 from ..core.ingress import find_matching_dispatch_groups
 from ..core.queue import enqueue_dispatch_group, record_dispatch_failure
 from ..domain.plan import filter_destinations_from_order
+from .history_data import (
+    build_dispatch_event_data,
+    get_latest_failed_destination_ids,
+)
 from .payload import parse_json_object
 
 
@@ -202,6 +207,365 @@ def _retry_dispatch_event(event_id: int) -> dict[str, Any]:
     }
 
 
+def _load_event_history_context(
+    event_id: int,
+) -> tuple[list[Any], list[Any], dict[int, Any], dict[int, list[Any]]]:
+    """이벤트 이력 계산에 필요한 Job·Log·Group·Destination을 조회한다."""
+    jobs = db.session.query(ModelFPDispatchJob).filter(
+        ModelFPDispatchJob.fp_item_id == event_id,
+    ).order_by(ModelFPDispatchJob.id).all()
+    logs = db.session.query(ModelFPDispatchLog).filter(
+        ModelFPDispatchLog.fp_item_id == event_id,
+    ).order_by(ModelFPDispatchLog.id).all()
+    group_ids = {int(job.group_id) for job in jobs}
+    logged_destination_ids = {
+        int(log_item.destination_id)
+        for log_item in logs
+        if log_item.destination_id is not None
+    }
+    if logged_destination_ids:
+        legacy_destinations = db.session.query(ModelFPDestination).filter(
+            ModelFPDestination.id.in_(logged_destination_ids),
+        ).all()
+        group_ids.update(
+            int(destination.group_id)
+            for destination in legacy_destinations
+            if destination.group_id is not None
+        )
+    if not group_ids:
+        return jobs, logs, {}, {}
+
+    groups_by_id = {
+        group.id: group
+        for group in db.session.query(ModelFPDispatchGroup).filter(
+            ModelFPDispatchGroup.id.in_(group_ids),
+        ).all()
+    }
+    destinations_by_group = {}
+    destinations = db.session.query(ModelFPDestination).filter(
+        ModelFPDestination.group_id.in_(group_ids),
+    ).order_by(
+        ModelFPDestination.group_id,
+        ModelFPDestination.sort_order,
+        ModelFPDestination.id,
+    ).all()
+    for destination in destinations:
+        destinations_by_group.setdefault(destination.group_id, []).append(
+            destination,
+        )
+    return jobs, logs, groups_by_id, destinations_by_group
+
+
+def _get_event_failed_destination_ids(
+    item: ModelFPItem,
+) -> dict[int, list[int]]:
+    """이벤트 상세 이력의 공통 상태 판정으로 현재 실패 동작을 구한다."""
+    context = _load_event_history_context(int(item.id))
+    event_data = build_dispatch_event_data(
+        item,
+        *context,
+        include_details=False,
+    )
+    return get_latest_failed_destination_ids(event_data)
+
+
+def _has_active_group_job(event_id: int, group_id: int) -> bool:
+    """이벤트의 특정 그룹에 대기 또는 실행 중인 Job이 있는지 확인한다."""
+    return db.session.query(ModelFPDispatchJob.id).filter(
+        ModelFPDispatchJob.fp_item_id == event_id,
+        ModelFPDispatchJob.group_id == group_id,
+        ModelFPDispatchJob.status.in_(('PENDING', 'RUNNING')),
+    ).first() is not None
+
+
+def _enqueue_failed_destination_steps(
+    event_id: int,
+    group_id: int,
+    failed_steps: list[dict[str, Any]],
+    item_data: dict[str, Any],
+    raw_data: dict[str, Any],
+    failed_destination_ids: list[int],
+) -> tuple[str, int]:
+    """실패한 Destination 스냅샷만 새 Job으로 등록한다."""
+    try:
+        with db.session.begin_nested():
+            persisted = enqueue_dispatch_group(
+                group_id,
+                event_id,
+                item_data,
+                raw_data,
+                failed_steps,
+                dedupe_key=(
+                    f'event-failed-retry:{event_id}:{group_id}:'
+                    f'{uuid.uuid4().hex}'
+                ),
+                force=True,
+                commit_transaction=False,
+                raise_errors=True,
+            )
+        return ('queued', len(failed_steps)) if persisted else ('failed', 0)
+    except Exception:
+        P.logger.exception(
+            'Dispatch failed-action retry registration failed: '
+            'event_id=%s group_id=%s destination_ids=%s',
+            event_id, group_id, failed_destination_ids,
+        )
+        return 'failed', 0
+
+
+def _register_failed_destination_group(
+    event_id: int,
+    group_id: int,
+    entry: dict[str, Any] | None,
+    failed_destination_ids: list[int],
+    item_data: dict[str, Any],
+    raw_data: dict[str, Any],
+) -> tuple[str, int]:
+    """활성 그룹에서 실패한 Destination만 새 Job으로 등록한다."""
+    if entry is None:
+        return 'skipped', 0
+
+    failed_ids = set(failed_destination_ids)
+    failed_steps = [
+        step for step in entry['destinations']
+        if int(step.get('id') or 0) in failed_ids
+    ]
+    if not failed_steps or _has_active_group_job(event_id, group_id):
+        return 'skipped', 0
+
+    return _enqueue_failed_destination_steps(
+        event_id,
+        group_id,
+        failed_steps,
+        item_data,
+        raw_data,
+        failed_destination_ids,
+    )
+
+
+def _register_failed_destination_groups(
+    event_id: int,
+    failed_by_group: dict[int, list[int]],
+    item_data: dict[str, Any],
+    raw_data: dict[str, Any],
+) -> dict[str, Any]:
+    """현재 활성 조건에 맞는 그룹별 실패 Destination을 대기열에 등록한다."""
+    matched_groups = find_matching_dispatch_groups(item_data, raw_data)
+    matched_by_id = {
+        int(entry['group']['id']): entry
+        for entry in matched_groups
+    }
+    result = {
+        'queued_groups': [],
+        'skipped_groups': [],
+        'failed_groups': [],
+        'queued_destinations': 0,
+    }
+    for group_id, failed_destination_ids in failed_by_group.items():
+        status, destination_count = _register_failed_destination_group(
+            event_id,
+            group_id,
+            matched_by_id.get(group_id),
+            failed_destination_ids,
+            item_data,
+            raw_data,
+        )
+        if status == 'queued':
+            result['queued_groups'].append(group_id)
+            result['queued_destinations'] += destination_count
+        elif status == 'skipped':
+            result['skipped_groups'].append(group_id)
+        else:
+            result['failed_groups'].append(group_id)
+    return result
+
+
+def _build_failed_retry_result(
+    event_id: int,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """실패 Destination 재실행 등록 결과에 상태와 안내 문구를 추가한다."""
+    queued_groups = result['queued_groups']
+    skipped_groups = result['skipped_groups']
+    failed_groups = result['failed_groups']
+    queued_destinations = result['queued_destinations']
+
+    if queued_groups:
+        status = 'partial' if skipped_groups or failed_groups else 'success'
+        message = (
+            f'{queued_destinations}개 실패 동작을 '
+            f'{len(queued_groups)}개 그룹에 재등록했습니다.'
+        )
+        if skipped_groups:
+            message += f' {len(skipped_groups)}개 그룹은 건너뛰었습니다.'
+        if failed_groups:
+            message += f' {len(failed_groups)}개 그룹 등록에 실패했습니다.'
+    elif failed_groups:
+        status = 'failed'
+        message = f'{len(failed_groups)}개 그룹의 실패 동작 재등록에 실패했습니다.'
+    else:
+        status = 'skipped'
+        message = '실패한 Destination이 속한 활성 그룹 또는 재실행 가능한 동작이 없습니다.'
+
+    return {
+        'event_id': event_id,
+        'status': status,
+        'queued_groups': len(queued_groups),
+        'queued_destinations': queued_destinations,
+        'skipped_groups': len(skipped_groups),
+        'failed_groups': len(failed_groups),
+        'msg': message,
+    }
+
+
+def _retry_failed_dispatch_event(event_id: int) -> dict[str, Any]:
+    """선택 이벤트의 최신 실패 Destination만 그룹별 새 Job으로 등록한다."""
+    result = {
+        'queued_groups': [],
+        'skipped_groups': [],
+        'failed_groups': [],
+        'queued_destinations': 0,
+    }
+
+    try:
+        with F.app.app_context():
+            begin_write_transaction(db.session, ModelFPItem)
+            item = db.session.query(ModelFPItem).filter(
+                ModelFPItem.id == event_id,
+            ).with_for_update().first()
+            if item is None or item.dispatch_status == 'DELETED':
+                db.session.rollback()
+                return {
+                    'event_id': event_id,
+                    'status': 'failed',
+                    'queued_groups': 0,
+                    'queued_destinations': 0,
+                    'msg': 'GDS 변경 이력을 찾을 수 없습니다.',
+                }
+
+            failed_by_group = _get_event_failed_destination_ids(item)
+            if not failed_by_group:
+                db.session.rollback()
+                return {
+                    'event_id': event_id,
+                    'status': 'skipped',
+                    'queued_groups': 0,
+                    'queued_destinations': 0,
+                    'msg': '현재 재실행할 수 있는 실패 Destination이 없습니다.',
+                }
+
+            item_data = item.as_dict()
+            raw_data = item.data if isinstance(item.data, dict) else {}
+            result = _register_failed_destination_groups(
+                event_id,
+                failed_by_group,
+                item_data,
+                raw_data,
+            )
+
+            if result['queued_groups'] and not result['failed_groups']:
+                item.dispatch_status = 'ENQUEUED'
+                item.dispatch_retry_count = 0
+                item.dispatch_retry_at = None
+                item.dispatch_failure_logged = False
+            db.session.commit()
+
+        if result['queued_groups'] or result['failed_groups']:
+            try:
+                notify_dispatch_log_updated(event_id)
+            except Exception:
+                P.logger.exception(
+                    'Dispatch failed-action retry registration notification failed: '
+                    'event_id=%s',
+                    event_id,
+                )
+    except Exception:
+        with F.app.app_context():
+            db.session.rollback()
+        P.logger.exception(
+            'Dispatch failed-action retry transaction failed: event_id=%s',
+            event_id,
+        )
+        return {
+            'event_id': event_id,
+            'status': 'failed',
+            'queued_groups': 0,
+            'queued_destinations': 0,
+            'msg': '실패 동작 재실행 작업 등록 중 데이터베이스 오류가 발생했습니다.',
+        }
+
+    return _build_failed_retry_result(event_id, result)
+
+
+def _bulk_event_retry_response(
+    arg1: Any,
+    label: str,
+    retry_event: Any,
+) -> dict[str, Any]:
+    """이벤트별 재실행 함수를 실행하고 일괄 결과를 집계한다."""
+    try:
+        payload = parse_json_object(arg1, label=label)
+        event_ids = _parse_bulk_event_ids(payload.get('event_ids'))
+    except ValueError as exc:
+        return {'ret': 'warning', 'msg': str(exc)}
+
+    results = []
+    for event_id in event_ids:
+        try:
+            results.append(retry_event(event_id))
+        except Exception:
+            with F.app.app_context():
+                db.session.rollback()
+            P.logger.exception(
+                'Dispatch bulk retry failed: event_id=%s', event_id,
+            )
+            results.append({
+                'event_id': event_id,
+                'status': 'failed',
+                'queued_groups': 0,
+                'msg': '재실행 작업 등록 중 예기치 않은 오류가 발생했습니다.',
+            })
+
+    return _aggregate_bulk_event_retry_results(event_ids, results)
+
+
+def _aggregate_bulk_event_retry_results(
+    event_ids: list[int],
+    results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """이벤트별 재실행 결과를 공통 일괄 응답으로 집계한다."""
+    counts = {
+        status: sum(
+            1 for result in results if result['status'] == status
+        )
+        for status in ('success', 'skipped', 'partial', 'failed')
+    }
+    if counts['failed'] and not counts['success'] and not counts['partial']:
+        response_status = 'danger'
+    elif counts['partial'] or counts['failed'] or counts['skipped']:
+        response_status = 'warning'
+    else:
+        response_status = 'success'
+
+    message = (
+        f'{len(event_ids)}개 이벤트 중 '
+        f'{counts["success"]}개 등록, '
+        f'{counts["partial"]}개 부분 등록, '
+        f'{counts["skipped"]}개 건너뜀, '
+        f'{counts["failed"]}개 실패'
+    )
+    return {
+        'ret': response_status,
+        'msg': message,
+        'requested': len(event_ids),
+        'queued': counts['success'],
+        'partial': counts['partial'],
+        'skipped': counts['skipped'],
+        'failed': counts['failed'],
+        'results': results,
+    }
+
+
 def _single_event_retry_response(result: dict[str, Any]) -> dict[str, Any]:
     """공통 재실행 결과를 기존 단건 명령의 응답 형식으로 변환한다."""
     status_to_ret = {
@@ -235,62 +599,23 @@ class DispatchRetryHandlerMixin:
     def _handle_dispatch_event_retry_bulk(
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any]:
-        """선택한 이벤트들을 독립적으로 재실행하고 결과를 집계한다."""
-        try:
-            payload = parse_json_object(
-                arg1, label='배포 실행 이력 일괄 재실행 데이터',
-            )
-            event_ids = _parse_bulk_event_ids(payload.get('event_ids'))
-        except ValueError as exc:
-            return {'ret': 'warning', 'msg': str(exc)}
-
-        results = []
-        for event_id in event_ids:
-            try:
-                results.append(_retry_dispatch_event(event_id))
-            except Exception:
-                with F.app.app_context():
-                    db.session.rollback()
-                P.logger.exception(
-                    'Dispatch bulk retry failed: event_id=%s', event_id,
-                )
-                results.append({
-                    'event_id': event_id,
-                    'status': 'failed',
-                    'queued_groups': 0,
-                    'msg': '재실행 작업 등록 중 예기치 않은 오류가 발생했습니다.',
-                })
-
-        counts = {
-            status: sum(
-                1 for result in results if result['status'] == status
-            )
-            for status in ('success', 'skipped', 'partial', 'failed')
-        }
-        if counts['failed'] and not counts['success'] and not counts['partial']:
-            response_status = 'danger'
-        elif counts['partial'] or counts['failed'] or counts['skipped']:
-            response_status = 'warning'
-        else:
-            response_status = 'success'
-
-        message = (
-            f'{len(event_ids)}개 이벤트 중 '
-            f'{counts["success"]}개 등록, '
-            f'{counts["partial"]}개 부분 등록, '
-            f'{counts["skipped"]}개 건너뜀, '
-            f'{counts["failed"]}개 실패'
+        """선택한 이벤트들을 전체 실행 계획으로 다시 등록하고 결과를 집계한다."""
+        return _bulk_event_retry_response(
+            arg1,
+            '배포 실행 이력 일괄 재실행 데이터',
+            _retry_dispatch_event,
         )
-        return {
-            'ret': response_status,
-            'msg': message,
-            'requested': len(event_ids),
-            'queued': counts['success'],
-            'partial': counts['partial'],
-            'skipped': counts['skipped'],
-            'failed': counts['failed'],
-            'results': results,
-        }
+
+    @staticmethod
+    def _handle_dispatch_event_retry_failed_bulk(
+        arg1: Any = None, arg2: Any = None, arg3: Any = None,
+    ) -> dict[str, Any]:
+        """선택한 이벤트의 최신 실패 Destination만 재실행하고 결과를 집계한다."""
+        return _bulk_event_retry_response(
+            arg1,
+            '배포 실행 이력 실패 재실행 데이터',
+            _retry_failed_dispatch_event,
+        )
 
     @staticmethod
     def _handle_dispatch_event_action_retry(
