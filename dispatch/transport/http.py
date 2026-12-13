@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import time
 from copy import deepcopy
@@ -536,11 +537,12 @@ def read_response_limited(
 
 
 def parse_float(val: Any) -> float | None:
-    """값을 실수로 변환하고 변환할 수 없으면 None을 반환한다."""
+    """유한한 실수만 반환하고 변환 불가·무한대·NaN은 제외한다."""
     try:
-        return float(val)
-    except (TypeError, ValueError):
+        number = float(val)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def extract_retry_after_details(

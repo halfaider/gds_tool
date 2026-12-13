@@ -1,7 +1,7 @@
 """Dispatch 데이터베이스 트랜잭션 유틸리티."""
 
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Generator
 
 
 def begin_write_transaction(session: Any, model: Any) -> Any:
@@ -25,7 +25,9 @@ def begin_write_transaction(session: Any, model: Any) -> Any:
 
 
 @contextmanager
-def write_transaction_scope(session: Any, model: Any) -> Iterator[None]:
+def write_transaction_scope(
+    session: Any, model: Any,
+) -> Generator[None, None, None]:
     """쓰기 트랜잭션을 시작하고 미커밋 상태로 끝나면 롤백한다.
 
     호출자는 작업이 성공한 경우 명시적으로 commit()해야 한다. 정상 반환,

@@ -93,10 +93,11 @@ def _get_scan_folder_path(
         str(local_path or '').rstrip('/\\'),
     )
     path_module = get_path_module(target_path)
+    # BaseDispatcher 배치는 공통 부모 폴더 경로를 만들어 전달하므로 폴더로 확정된다.
     if is_batch:
         return target_path or '/'
 
-    # 유형을 알 수 없으면 파일/폴더 추측을 피하고 전달받은 경로를 그대로 사용한다.
+    # 유형을 알 수 없으면 경로를 추측하지 않고 원래 경로를 전달한다.
     if is_folder is None or is_folder:
         return target_path or '/'
 
@@ -106,7 +107,7 @@ def _get_scan_folder_path(
 
 def _get_bookoasis_scan_data(
     destination: dict[str, Any], item: dict[str, Any], raw: dict[str, Any],
-) -> tuple[str, str, dict[str, Any], str, bool | None]:
+) -> tuple[str, str, dict[str, Any], str]:
     """요청 경로와 설정된 라이브러리 중 일치하는 항목을 찾는다."""
     context = get_event_context(destination, item, raw)
     if context.get('path_error'):
@@ -122,6 +123,11 @@ def _get_bookoasis_scan_data(
             local_path, metadata_is_folder, KNOWN_FILE_EXTENSIONS,
         )
 
+    if not is_batch and is_folder is None:
+        P.logger.warning(
+            '파일/폴더 여부 판단 불가: path="%s"',
+            local_path,
+        )
     target_path = posixpath.normpath(
         _get_scan_folder_path(local_path, is_batch, is_folder)
     )
@@ -137,7 +143,7 @@ def _get_bookoasis_scan_data(
             f'BookOasis 라이브러리 매핑에서 경로를 찾을 수 없습니다: {target_path}'
         )
     library_type, library, relative_path = selected
-    return target_path, library_type, library, relative_path, is_folder
+    return target_path, library_type, library, relative_path
 
 
 class BookOasisDispatcher(BaseDispatcher):
@@ -153,14 +159,9 @@ class BookOasisDispatcher(BaseDispatcher):
         headers: dict[str, Any] = {}
         request_body = None
         try:
-            _target_path, library_type, library, relative_path, is_folder = (
+            _target_path, library_type, library, relative_path = (
                 _get_bookoasis_scan_data(destination, item, raw)
             )
-            if item.get('_dispatch_is_batch') is not True and is_folder is None:
-                P.logger.warning(
-                    '파일/폴더 여부 판단 불가: path="%s"',
-                    _target_path,
-                )
             base_url, _options = get_destination_connection(destination)
             library_id = _get_library_id(library)
             timeout = int(destination.get('timeout') or default_timeout or 60)
@@ -226,7 +227,7 @@ class BookOasisDispatcher(BaseDispatcher):
         raw: dict[str, Any],
     ) -> dict[str, Any]:
         base_url, _options = get_destination_connection(destination)
-        target_path, library_type, library, relative_path, _is_folder = (
+        target_path, library_type, library, relative_path = (
             _get_bookoasis_scan_data(destination, item, raw)
         )
         scan_request = prepare_step_request(

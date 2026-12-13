@@ -3,6 +3,7 @@
 import json
 import time
 from typing import Any
+from urllib.parse import quote
 
 from ..base import BaseDispatcher
 from ....setup import P
@@ -23,6 +24,15 @@ from ..execution_log import (
     make_failure_log,
     make_request_log,
     update_request_log,
+)
+from .metadata_cache import get_plex_metadata_cache
+from .metadata_resolver import (
+    PlexAPIError,
+    PlexMetadataResolver,
+    PlexMetadataTarget,
+    build_metadata_cache_key,
+    find_library_section,
+    is_metadata_refresh_event,
 )
 
 
@@ -84,69 +94,6 @@ def _make_skipped_log(
     return log_data
 
 
-def _extract_sections(response_data: Any) -> list[dict[str, Any]]:
-    """Plex 라이브러리 섹션과 각 섹션에 설정된 위치 경로를 조회한다."""
-    if not isinstance(response_data, dict):
-        return []
-    container = response_data.get('MediaContainer') or {}
-    if not isinstance(container, dict):
-        return []
-    sections = container.get('Directory') or []
-    if isinstance(sections, dict):
-        sections = [sections]
-    if not isinstance(sections, list):
-        return []
-
-    result = []
-    for section in sections:
-        if not isinstance(section, dict):
-            continue
-        locations = section.get('Location') or []
-        if isinstance(locations, dict):
-            locations = [locations]
-        if not isinstance(locations, list):
-            continue
-        for location in locations:
-            if not isinstance(location, dict) or not location.get('path'):
-                continue
-            section_id = section.get('key') or section.get('id')
-            if section_id is None:
-                continue
-            result.append({
-                'section_id': str(section_id),
-                'name': str(section.get('title') or ''),
-                'root_path': str(location['path']),
-            })
-    return result
-
-
-def _select_section(
-    sections: list[dict[str, Any]], target_path: str,
-) -> tuple[dict[str, Any], str] | None:
-    """대상 경로를 포함하는 가장 구체적인 라이브러리 위치를 선택한다."""
-    target_module, normalized_target = _normalize_path(target_path)
-    matches = []
-    for section in sections:
-        try:
-            root_module, normalized_root = _normalize_path(section.get('root_path') or '')
-            if root_module is not target_module:
-                continue
-            if target_module.commonpath((normalized_target, normalized_root)) != normalized_root:
-                continue
-        except (ValueError, OSError):
-            continue
-        relative_path = target_module.relpath(normalized_target, normalized_root)
-        matches.append((len(normalized_root), section, relative_path))
-
-    if not matches:
-        return None
-    matches.sort(key=lambda item: item[0], reverse=True)
-    if len(matches) > 1 and matches[0][0] == matches[1][0]:
-        raise ValueError(f'Plex 라이브러리 경로가 중복되어 대상을 결정할 수 없습니다: {target_path}')
-    _, section, relative_path = matches[0]
-    return section, '' if relative_path == '.' else relative_path
-
-
 def _get_scan_path(
     local_path: str, is_batch: bool, is_folder: bool | None,
 ) -> str:
@@ -179,7 +126,7 @@ class PlexDispatcher(BaseDispatcher):
         self, base_url: str, headers: dict[str, str], timeout: int,
         verify_ssl: bool, target_path: str,
         params: dict[str, Any] | None = None,
-    ) -> tuple[dict[str, Any], str]:
+    ) -> dict[str, Any]:
         sections_url = join_url(base_url, '/library/sections')
         status_code, response_data, response_text, response_headers = request_json(
             'GET', sections_url, headers=headers, params=params,
@@ -189,13 +136,15 @@ class PlexDispatcher(BaseDispatcher):
             raise PlexAPIError(
                 status_code, response_text, response_headers, sections_url,
             )
-        selected = _select_section(_extract_sections(response_data), target_path)
+        selected = find_library_section(response_data, target_path)
         if selected is None:
             raise ValueError(
                 f'Plex 라이브러리에서 경로를 찾을 수 없습니다: {target_path}'
             )
-        section, relative_path = selected
-        return section, relative_path
+        section_id = str(selected.get('key') or selected.get('id') or '')
+        if not section_id:
+            raise ValueError('Plex 라이브러리 ID가 응답에 없습니다.')
+        return {'section_id': section_id}
 
     def _build_refresh_request(
         self, base_url: str, section: dict[str, Any], scan_path: str,
@@ -205,6 +154,171 @@ class PlexDispatcher(BaseDispatcher):
             base_url, f"/library/sections/{section['section_id']}/refresh",
         )
         return request_url, {'path': scan_path, 'force': 0}
+
+    def _send_metadata_refresh(
+        self,
+        destination: dict[str, Any],
+        item: dict[str, Any],
+        raw: dict[str, Any],
+        target: PlexMetadataTarget,
+        cache_hit: bool,
+        base_url: str,
+        base_headers: dict[str, Any],
+        timeout: int,
+        verify_ssl: bool,
+    ) -> dict[str, Any]:
+        """확정된 Plex metadata 아이템 하나에 대해서만 새로고침을 요청한다."""
+        request_url = join_url(
+            base_url,
+            f'/library/metadata/{quote(target.rating_key, safe="")}/refresh',
+        )
+        started_at = time.monotonic()
+        refresh_request = prepare_step_request(
+            destination, 'refresh', item, raw,
+            headers=base_headers, timeout=timeout,
+            verify_ssl=verify_ssl,
+            protected_params=('path', 'force'),
+        )
+        headers = refresh_request['headers']
+        if not get_header_value(headers, 'x-plex-token'):
+            raise ValueError(
+                'Plex 공통 Headers 템플릿에 X-Plex-Token을 입력하세요.'
+            )
+        params = refresh_request['params']
+        try:
+            status_code, _response_data, response_text, response_headers = request_json(
+                'PUT', request_url, headers=headers, params=params,
+                timeout=refresh_request['timeout'],
+                verify_ssl=refresh_request['verify_ssl'],
+            )
+        except Exception as exc:
+            failure = make_failure_log(
+                destination, item, raw, 'PUT', request_url,
+                headers, None, exc, started_at,
+            )
+            failure['request_url'] = make_request_log(
+                destination, item, raw, 'PUT', request_url,
+                headers=headers, params=params,
+            )['request_url']
+            return failure
+        target_summary = (
+            f'대상: {target.target_type} "{target.title}" '
+            f'(ratingKey={target.rating_key}, '
+            f'캐시={"적중" if cache_hit else "검색"})'
+        )
+        response_text = '\n'.join(
+            value for value in (target_summary, response_text) if value
+        )
+        log_data = make_request_log(
+            destination, item, raw, 'PUT', request_url,
+            headers=headers, params=params,
+        )
+        return update_request_log(
+            log_data, status_code, response_text,
+            response_headers, started_at,
+        )
+
+    def _execute_metadata_refresh(
+        self,
+        destination: dict[str, Any],
+        item: dict[str, Any],
+        raw: dict[str, Any],
+        local_path: str,
+        base_url: str,
+        base_headers: dict[str, Any],
+        lookup_headers: dict[str, Any],
+        lookup_params: dict[str, Any],
+        timeout: int,
+        verify_ssl: bool,
+    ) -> dict[str, Any]:
+        """메타데이터 이벤트를 ratingKey 검색·캐시·개별 갱신으로 처리한다."""
+        started_at = time.monotonic()
+        request_url = join_url(base_url, '/library/sections')
+        request_headers = lookup_headers
+        request_params = lookup_params
+        method = 'GET'
+        cache = None
+        cache_key = ''
+        resolver = None
+        resolving = False
+        try:
+            cache = get_plex_metadata_cache()
+            cache_key = build_metadata_cache_key(
+                base_url, destination.get('profile_id'), local_path,
+            )
+            resolver = PlexMetadataResolver(
+                base_url, lookup_headers, lookup_params,
+                timeout, verify_ssl,
+            )
+            resolving = True
+            target_data, cache_hit = cache.get_or_resolve(
+                cache_key,
+                lambda: resolver.resolve(local_path).as_dict(),
+            )
+            resolving = False
+            target = PlexMetadataTarget.from_dict(target_data)
+            method = 'PUT'
+            request_url = join_url(
+                base_url,
+                f'/library/metadata/{quote(target.rating_key, safe="")}/refresh',
+            )
+            request_headers = base_headers
+            request_params = {}
+            result = self._send_metadata_refresh(
+                destination, item, raw, target, cache_hit,
+                base_url, base_headers, timeout, verify_ssl,
+            )
+
+            # 캐시된 ratingKey가 Plex에서 사라진 경우에만 한 번 다시 검색한다.
+            if result.get('status_code') == 404 and not cache_hit:
+                cache.invalidate_if_matches(cache_key, target.rating_key)
+            if cache_hit and result.get('status_code') == 404:
+                resolving = True
+                target_data = cache.resolve_fresh(
+                    cache_key,
+                    lambda: resolver.resolve(local_path).as_dict(),
+                    stale_rating_key=target.rating_key,
+                )
+                resolving = False
+                target = PlexMetadataTarget.from_dict(target_data)
+                request_url = join_url(
+                    base_url,
+                    f'/library/metadata/{quote(target.rating_key, safe="")}/refresh',
+                )
+                result = self._send_metadata_refresh(
+                    destination, item, raw, target, False,
+                    base_url, base_headers, timeout, verify_ssl,
+                )
+                if result.get('status_code') == 404:
+                    cache.invalidate_if_matches(cache_key, target.rating_key)
+            result['elapsed_ms'] = int(
+                (time.monotonic() - started_at) * 1000
+            )
+            return result
+        except PlexAPIError as exc:
+            log_data = make_request_log(
+                destination, item, raw, exc.method, exc.request_url,
+                headers=request_headers, params=exc.params,
+            )
+            return update_request_log(
+                log_data, exc.status_code, exc.response_text,
+                exc.response_headers, started_at,
+            )
+        except Exception as exc:
+            if resolver is not None and resolving:
+                request_url = resolver.last_request_url or request_url
+                method = resolver.last_method or method
+                request_params = resolver.last_request_params
+            failure = make_failure_log(
+                destination, item, raw, method,
+                request_url, request_headers, None,
+                exc, started_at,
+            )
+            failure['request_url'] = make_request_log(
+                destination, item, raw, method, request_url,
+                headers=request_headers, params=request_params,
+            )['request_url']
+            return failure
 
     def execute(
         self, destination: dict[str, Any], item: dict[str, Any],
@@ -226,8 +340,9 @@ class PlexDispatcher(BaseDispatcher):
                     destination, item, raw, started_at,
                 )
             is_batch = item.get('_dispatch_is_batch') is True
+            metadata_refresh = is_metadata_refresh_event(item, local_path)
             is_folder = None
-            if not is_batch:
+            if not is_batch and not metadata_refresh:
                 raw_data = raw if isinstance(raw, dict) else {}
                 metadata_is_folder = normalize_event_metadata(
                     ((raw_data.get('msg') or {}).get('data') or {}), item,
@@ -240,7 +355,11 @@ class PlexDispatcher(BaseDispatcher):
                         '파일/폴더 여부 판단 불가: path="%s"',
                         local_path,
                     )
-            scan_path = _get_scan_path(local_path, is_batch, is_folder)
+            scan_path = (
+                ''
+                if metadata_refresh
+                else _get_scan_path(local_path, is_batch, is_folder)
+            )
             base_url, timeout, headers = self._connection(destination)
             base_headers = dict(headers)
             timeout = max(1, min(300, int(destination.get('timeout') or default_timeout or timeout)))
@@ -258,7 +377,14 @@ class PlexDispatcher(BaseDispatcher):
                     'Plex 공통 Headers 템플릿에 X-Plex-Token을 입력하세요.'
                 )
             params = lookup_request['params']
-            section, _relative_path = self._resolve_section(
+            if metadata_refresh:
+                return self._execute_metadata_refresh(
+                    destination, item, raw, local_path,
+                    base_url, base_headers, headers, params,
+                    lookup_request['timeout'],
+                    lookup_request['verify_ssl'],
+                )
+            section = self._resolve_section(
                 base_url, headers, lookup_request['timeout'],
                 lookup_request['verify_ssl'], scan_path,
                 params=lookup_request['params'],
@@ -294,7 +420,7 @@ class PlexDispatcher(BaseDispatcher):
             )
         except PlexAPIError as exc:
             log_data = make_request_log(
-                destination, item, raw, 'GET', exc.request_url,
+                destination, item, raw, exc.method, exc.request_url,
                 headers=headers, params=params,
             )
             return update_request_log(
@@ -318,7 +444,9 @@ class PlexDispatcher(BaseDispatcher):
         self, destination: dict[str, Any], events: list[dict[str, Any]],
         default_timeout: int = 60,
     ) -> list[dict[str, Any]]:
-        """여러 이벤트는 공통 부모 폴더를 대상으로 선택한 동작을 실행한다."""
+        """메타데이터 아이템 갱신과 일반 파일의 부모 폴더 스캔을 분리 처리한다."""
+        if not events:
+            return []
         if len(events) == 1:
             event = events[0]
             return [self.execute(
@@ -328,9 +456,12 @@ class PlexDispatcher(BaseDispatcher):
                 default_timeout=default_timeout,
             )]
 
-        batch_events = list(events)
-        actionable_events = []
-        for event in events:
+        profile_id = destination.get('profile_id')
+        results: dict[int, dict[str, Any]] = {}
+        metadata_groups: dict[str, list[tuple[int, dict[str, Any], dict[str, Any]]]] = {}
+        regular_events: list[tuple[int, dict[str, Any]]] = []
+
+        for index, event in enumerate(events):
             event_item = event.get('item_data') or {}
             event_raw = event.get('raw_data') or {}
             event_context = get_event_context(
@@ -342,38 +473,69 @@ class PlexDispatcher(BaseDispatcher):
                 and event_path
                 and _is_metadata_remove_file(event_item, event_path)
             ):
-                continue
-            actionable_events.append(event)
+                results[index] = _make_skipped_log(
+                    destination, event_item, event_raw, time.monotonic(),
+                )
+            elif (
+                not event_context.get('path_error')
+                and event_path
+                and is_metadata_refresh_event(event_item, event_path)
+            ):
+                cache_key = build_metadata_cache_key(
+                    '', profile_id, event_path,
+                )
+                metadata_groups.setdefault(cache_key, []).append(
+                    (index, event_item, event_raw),
+                )
+            else:
+                regular_events.append((index, event))
 
-        if not actionable_events:
-            started_at = time.monotonic()
-            return [
-                _make_skipped_log(
+        for grouped_events in metadata_groups.values():
+            index, event_item, event_raw = grouped_events[0]
+            result = self.execute(
+                destination, event_item, event_raw,
+                default_timeout=default_timeout,
+            )
+            for event_index, _item, _raw in grouped_events:
+                results[event_index] = dict(result)
+
+        if regular_events:
+            if len(regular_events) == 1:
+                event_index, event = regular_events[0]
+                results[event_index] = self.execute(
                     destination,
                     event.get('item_data') or {},
                     event.get('raw_data') or {},
-                    started_at,
+                    default_timeout=default_timeout,
                 )
-                for event in events
-            ]
+            else:
+                regular_results = self._execute_parent_folder_batch(
+                    destination,
+                    [event for _index, event in regular_events],
+                    default_timeout,
+                )
+                for (event_index, _event), result in zip(
+                    regular_events, regular_results,
+                ):
+                    results[event_index] = result
 
-        batch_events[-1] = dict(actionable_events[-1])
-        return self._execute_parent_folder_batch(
-            destination, batch_events, default_timeout,
-        )
+        return [results[index] for index in range(len(events))]
 
     def preview(
         self, destination: dict[str, Any], item: dict[str, Any],
         raw: dict[str, Any],
     ) -> dict[str, Any]:
+        """실제 네트워크 호출 없이 Plex 스캔 또는 메타데이터 갱신 계획을 만든다."""
         context = get_event_context(destination, item, raw)
         if context.get('path_error'):
             raise ValueError(context['path_error'])
+
         local_path = str(context.get('local_path') or '')
         is_batch = item.get('_dispatch_is_batch') is True
         is_metadata_remove = _is_metadata_remove_file(item, local_path)
+        metadata_refresh = is_metadata_refresh_event(item, local_path)
         is_folder = None
-        if not is_batch:
+        if not is_batch and not metadata_refresh:
             raw_data = raw if isinstance(raw, dict) else {}
             metadata_is_folder = normalize_event_metadata(
                 ((raw_data.get('msg') or {}).get('data') or {}), item,
@@ -381,73 +543,97 @@ class PlexDispatcher(BaseDispatcher):
             is_folder = resolve_is_folder(
                 local_path, metadata_is_folder, KNOWN_FILE_EXTENSIONS,
             )
-        scan_path = _get_scan_path(local_path, is_batch, is_folder)
+        scan_path = (
+            '' if metadata_refresh
+            else _get_scan_path(local_path, is_batch, is_folder)
+        )
         PlexConfig().normalize_operation(destination.get('operation'))
-        base_url, timeout, headers = self._connection(destination)
+        base_url, timeout, base_headers = self._connection(destination)
+        verify_ssl = bool(destination.get('verify_ssl', True))
         lookup_request = prepare_step_request(
             destination, 'section_lookup', item, raw,
-            headers=headers, timeout=timeout,
-            verify_ssl=bool(destination.get('verify_ssl', True)),
+            headers=base_headers, timeout=timeout, verify_ssl=verify_ssl,
         )
+        if not get_header_value(lookup_request['headers'], 'x-plex-token'):
+            raise ValueError(
+                'Plex 공통 Headers 템플릿에 X-Plex-Token을 입력하세요.'
+            )
+        lookup_preview = {
+            'method': 'GET',
+            'url': join_url(base_url, '/library/sections'),
+            'headers': json.loads(
+                mask_sensitive_headers(lookup_request['headers'])
+            ),
+            'target_path': local_path if metadata_refresh else scan_path,
+            'selection': 'Location 경로 최장 일치',
+        }
+        if lookup_request['params']:
+            lookup_preview['params'] = lookup_request['params']
+
+        if metadata_refresh:
+            refresh_request = prepare_step_request(
+                destination, 'refresh', item, raw,
+                headers=base_headers, timeout=lookup_request['timeout'],
+                verify_ssl=lookup_request['verify_ssl'],
+                protected_params=('path', 'force'),
+            )
+            if not get_header_value(refresh_request['headers'], 'x-plex-token'):
+                raise ValueError(
+                    'Plex 공통 Headers 템플릿에 X-Plex-Token을 입력하세요.'
+                )
+            return {
+                'section_lookup': {
+                    **lookup_preview,
+                    'selection': '라이브러리 위치 확인 후 Search Hub로 ratingKey 검색',
+                },
+                'scan': {
+                    'skipped': True,
+                    'reason': (
+                        '메타데이터 이벤트는 부분 스캔 대신 '
+                        '대상 아이템의 ratingKey를 찾아 개별 갱신합니다.'
+                    ),
+                },
+                'metadata_refresh': {
+                    'method': 'PUT',
+                    'url': join_url(
+                        base_url, '/library/metadata/{ratingKey}/refresh',
+                    ),
+                    'headers': json.loads(
+                        mask_sensitive_headers(refresh_request['headers'])
+                    ),
+                    'params': refresh_request['params'],
+                    'target_type': '라이브러리 유형과 파일명으로 자동 판별',
+                    'target_id': '실행 시 ratingKey 조회 또는 캐시 사용',
+                },
+            }
+
         scan_url, scan_params = self._build_refresh_request(
             base_url, {'section_id': '{section_id}'}, scan_path,
         )
         scan_request = prepare_step_request(
             destination, 'refresh', item, raw,
-            headers=headers, params=scan_params,
-            timeout=timeout,
-            verify_ssl=bool(destination.get('verify_ssl', True)),
+            headers=base_headers, params=scan_params,
+            timeout=timeout, verify_ssl=verify_ssl,
             protected_params=('path', 'force'),
         )
-        if (
-            not get_header_value(lookup_request['headers'], 'x-plex-token')
-            or not get_header_value(scan_request['headers'], 'x-plex-token')
-        ):
+        if not get_header_value(scan_request['headers'], 'x-plex-token'):
             raise ValueError(
                 'Plex 공통 Headers 템플릿에 X-Plex-Token을 입력하세요.'
             )
-        preview_headers = json.loads(
-            mask_sensitive_headers(lookup_request['headers'])
-        )
-        scan_headers = json.loads(
-            mask_sensitive_headers(scan_request['headers'])
-        )
-        lookup_preview = {
-            'method': 'GET',
-            'url': join_url(base_url, '/library/sections'),
-            'headers': preview_headers,
-            'target_path': scan_path,
-            'selection': 'Location 경로 최장 일치',
+        scan_preview = {
+            'method': 'POST',
+            'url': scan_url,
+            'headers': json.loads(
+                mask_sensitive_headers(scan_request['headers'])
+            ),
+            'params': scan_request['params'],
         }
-        if lookup_request['params']:
-            lookup_preview['params'] = lookup_request['params']
-        return {
-            'section_lookup': lookup_preview,
-            'scan': {
-                'method': 'POST',
-                'url': scan_url,
-                'headers': scan_headers,
-                'params': scan_request['params'],
-                **({
-                    'skipped': True,
-                    'reason': (
-                        '메타데이터 파일 REMOVE_FILE 이벤트이므로 '
-                        'Plex 스캔을 생략합니다.'
-                    ),
-                } if is_metadata_remove else {}),
-            },
-        }
-
-
-class PlexAPIError(RuntimeError):
-    """Plex 라이브러리 조회 API가 실패 응답을 반환했을 때 발생하는 예외."""
-
-    def __init__(
-        self, status_code: int, response_text: str,
-        response_headers: dict[str, str], request_url: str,
-    ) -> None:
-        super().__init__(f'Plex 라이브러리 조회 실패: HTTP {status_code}')
-        self.status_code = status_code
-        self.response_text = response_text
-        self.response_headers = response_headers
-        self.request_url = request_url
+        if is_metadata_remove:
+            scan_preview.update({
+                'skipped': True,
+                'reason': (
+                    '메타데이터 파일 REMOVE_FILE 이벤트이므로 '
+                    'Plex 스캔을 생략합니다.'
+                ),
+            })
+        return {'section_lookup': lookup_preview, 'scan': scan_preview}

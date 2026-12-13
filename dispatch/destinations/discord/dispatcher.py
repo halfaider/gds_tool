@@ -4,9 +4,10 @@ import json
 from typing import Any
 
 from ....setup import P
+from ...cache import get_dispatch_cache
 from ..base import BaseDispatcher
 from ..execution import execute_http_request
-from ...transport.http import format_dispatch_error
+from ...transport.http import format_dispatch_error, parse_float
 from ...config.template import TemplateRenderer
 from ...domain.queue import DispatchQueuePolicy
 from ...domain.status import DISCORD_QUEUE_STAGE, DISCORD_QUEUE_RUNNING_STAGE
@@ -169,16 +170,17 @@ def set_discord_global_cooldown(wait_seconds: float) -> None:
 
 def _get_discord_bucket_key(destination_id: int | None) -> str | None:
     """Dispatch ID에 연결된 Discord 제한 버킷 캐시 키를 반환한다."""
-    cache = getattr(P, 'cache', None)
-    if cache is None or destination_id is None:
+    if destination_id is None:
         return None
-    try:
-        value = cache.get(f'discord:destination_bucket:{destination_id}')
-        if isinstance(value, bytes):
-            value = value.decode()
-        return str(value) if value else None
-    except Exception:
-        return None
+    value = get_dispatch_cache().get(
+        f'discord:destination_bucket:{destination_id}',
+    )
+    if isinstance(value, bytes):
+        try:
+            value = value.decode('utf-8')
+        except UnicodeError:
+            return None
+    return str(value) if value else None
 
 
 def _remember_discord_bucket(
@@ -191,16 +193,12 @@ def _remember_discord_bucket(
         return _get_discord_bucket_key(destination_id)
 
     bucket_key = f'{bucket}:{resource}' if resource else bucket
-    cache = getattr(P, 'cache', None)
-    if cache is not None and destination_id is not None:
-        try:
-            cache.set(
-                f'discord:destination_bucket:{destination_id}',
-                bucket_key,
-                ex=86400,
-            )
-        except Exception:
-            pass
+    if destination_id is not None:
+        get_dispatch_cache().set(
+            f'discord:destination_bucket:{destination_id}',
+            bucket_key,
+            ttl_seconds=86400,
+        )
     return bucket_key
 
 
@@ -228,12 +226,12 @@ def apply_discord_rate_limit(
     wait_seconds = 0.0
 
     if log_data.get('status_code') == 429:
-        wait_seconds = float(log_data.get('retry_after') or 1.0)
+        wait_seconds = parse_float(log_data.get('retry_after')) or 1.0
         scope = str(rate_data.get('scope') or '').lower()
         if rate_data.get('global') or scope == 'global':
             set_discord_global_cooldown(wait_seconds)
     elif log_data.get('reset_after'):
-        wait_seconds = float(log_data['reset_after'])
+        wait_seconds = parse_float(log_data['reset_after']) or 0.0
 
     if bucket_key and wait_seconds > 0:
         set_cache_cooldown(f'discord:bucket:{bucket_key}', wait_seconds)
@@ -295,9 +293,10 @@ class DiscordDispatcher(BaseDispatcher):
     def apply_rate_limit(
         self, destination_id: int, log_data: dict[str, Any], retry_count: int,
     ) -> None:
+        retry_after = parse_float(log_data.get('retry_after'))
         if (
             log_data.get('status_code') in RETRYABLE_STATUS_CODES
-            and not log_data.get('retry_after')
+            and (retry_after is None or retry_after <= 0)
         ):
             wait_seconds = calculate_exponential_backoff(retry_count)
             log_data['retry_after'] = wait_seconds

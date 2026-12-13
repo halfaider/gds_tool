@@ -61,7 +61,6 @@
     <div class="text-muted">조건에 맞는 그룹은 병렬 실행하고 각 그룹은 설정된 실행 계획에 따라 동작을 실행합니다.</div>
   </div>
   <div>
-    <button id="open_inject_btn" class="btn btn-sm btn-outline-info mr-1">수동 데이터 주입 테스트</button>
     <button id="add_destination_btn" class="btn btn-sm btn-primary">+ 그룹 추가</button>
   </div>
 </div>
@@ -84,11 +83,12 @@
 {{ macros.m_tab_content_end() }}
 
 {{ macros.m_tab_content_start('history', true) }}
-<div class="d-flex justify-content-between align-items-center mb-2">
+<div class="d-flex justify-content-between align-items-center flex-wrap mb-2">
   <div>
     <h5 class="mb-1"><strong>배포 실행 이력</strong></h5>
     <div class="text-muted">GDS 변경 이벤트 하나당 한 건으로 표시합니다. 상세에서 해당 이벤트로 실행된 배포 그룹과 실행 동작별 상태를 확인할 수 있습니다.</div>
   </div>
+  <button id="open_inject_btn" class="btn btn-sm btn-outline-info ml-auto flex-shrink-0">수동 데이터 주입 테스트</button>
 </div>
 
 <form id="log_filter_form" class="form-inline mb-2">
