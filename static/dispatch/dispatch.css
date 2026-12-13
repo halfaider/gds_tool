@@ -99,13 +99,33 @@
   box-sizing: border-box;
   width: calc(100% - 1.25rem);
   max-width: calc(100% - 1.25rem);
+  min-width: 0;
   margin-left: 1.25rem;
-  overflow-x: auto;
+  overflow-x: hidden;
 }
 
 .event-detail-group .event-detail-table {
+  width: 100%;
+  table-layout: fixed;
   border-left: 0;
   border-right: 0;
+}
+
+.event-detail-row > td,
+.event-detail-extra-row > td {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.event-detail-group .event-detail-table td {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.event-detail-group .event-detail-table .event-detail-action-row > td:last-child,
+.event-detail-group .event-detail-table .event-detail-action-row > td:last-child .btn {
+  white-space: normal !important;
 }
 
 .event-detail-group .event-detail-table,
@@ -153,12 +173,12 @@
 .dispatch-col-select { width: 36px; }
 
 .dispatch-plan-order { width: 90px; }
-.dispatch-plan-type,
+.dispatch-plan-type { width: 130px; }
 .dispatch-detail-type,
-.dispatch-detail-status { width: 130px; }
+.dispatch-detail-status { width: 15%; }
 .dispatch-plan-operation { width: 150px; }
 .dispatch-plan-actions { width: 180px; }
-.dispatch-detail-actions { width: 90px; }
+.dispatch-detail-actions { width: 25%; }
 
 .dispatch-editor,
 .dispatch-template-source,
