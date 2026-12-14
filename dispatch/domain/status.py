@@ -21,11 +21,19 @@ def classify_group_status(
     job_status: str,
     action_statuses: list[str],
 ) -> str:
-    """그룹의 작업 상태와 Destination 상태를 하나의 화면 상태로 변환한다."""
-    if job_status == 'RUNNING':
+    """그룹 실행 시도와 동작별 최신 상태를 하나의 화면 상태로 변환한다."""
+    has_running_action = any(
+        status == 'RUNNING' for status in action_statuses
+    )
+    if job_status == 'RUNNING' or has_running_action:
         return 'RUNNING'
     if job_status == 'PENDING':
         return 'PENDING'
+
+    if action_statuses and all(
+        status == 'SUCCESS' for status in action_statuses
+    ):
+        return 'SUCCESS'
 
     has_failed_action = any(
         is_failed_action_status(status) for status in action_statuses
@@ -33,11 +41,18 @@ def classify_group_status(
     has_success_action = any(
         status == 'SUCCESS' for status in action_statuses
     )
+    has_pending_action = any(
+        status in ('PENDING', 'NOT_RUN') for status in action_statuses
+    )
+
     if has_failed_action and has_success_action:
         return 'PARTIAL'
-    if job_status == 'FAILED' or has_failed_action:
+    if has_failed_action:
         return 'FAILED'
-    return 'SUCCESS'
+    if has_pending_action:
+        return 'PENDING'
+    # 동작이 없는 정상 Job은 빈 실행 계획으로 간주한다.
+    return 'SUCCESS' if job_status == 'SUCCESS' else 'PENDING'
 
 
 def classify_event_status(
@@ -49,12 +64,9 @@ def classify_event_status(
     """이벤트의 최신 그룹 작업 및 동작 상태를 공통 우선순위로 분류한다."""
     has_running = any(
         status == 'RUNNING' for status, _stage in job_states
-    )
-    has_pending = dispatch_status == 'PENDING' or any(
+    ) or any(status == 'RUNNING' for status in action_statuses)
+    has_active_pending = dispatch_status == 'PENDING' or any(
         status == 'PENDING' for status, _ in job_states
-    )
-    has_failed_job = any(
-        status == 'FAILED' for status, _stage in job_states
     )
     has_failed_action = any(
         is_failed_action_status(status) for status in action_statuses
@@ -62,15 +74,20 @@ def classify_event_status(
     has_success_action = any(
         status == 'SUCCESS' for status in action_statuses
     )
+    has_pending_action = any(
+        status in ('PENDING', 'NOT_RUN') for status in action_statuses
+    )
 
     if has_running:
         return 'RUNNING'
-    if has_pending:
+    if has_active_pending:
         return 'PENDING'
     if has_failed_action and has_success_action:
         return 'PARTIAL'
-    if has_failed_job or has_failed_action:
+    if has_failed_action:
         return 'FAILED'
+    if has_pending_action:
+        return 'PENDING'
     if has_activity:
         return 'SUCCESS'
     return 'PENDING'
@@ -83,6 +100,8 @@ def count_action_statuses(action_statuses: list[str]) -> dict[str, int]:
         'success': sum(1 for status in action_statuses if status == 'SUCCESS'),
         'failed': sum(1 for status in action_statuses if is_failed_action_status(status)),
         'running': sum(1 for status in action_statuses if status == 'RUNNING'),
-        'pending': sum(1 for status in action_statuses if status == 'PENDING'),
-        'skipped': sum(1 for status in action_statuses if status == 'NOT_RUN'),
+        'pending': sum(
+            1 for status in action_statuses if status in ('PENDING', 'NOT_RUN')
+        ),
+        'skipped': 0,
     }

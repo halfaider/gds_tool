@@ -1,19 +1,19 @@
 // -----------------------------------------------------------------------------
 // 배포 그룹 및 실행 계획 렌더링
 // -----------------------------------------------------------------------------
-function get_server_type_label(serverType) {
-  var option = get_server_type_option(serverType);
-  return option ? option.label : serverType;
+function get_preset_label(presetKey) {
+  var option = get_preset_option(presetKey);
+  return option ? option.label : presetKey;
 }
 
-function get_server_type_option(serverType) {
+function get_preset_option(presetKey) {
   return preset_options_cache.find(function(item) {
-    return item.server_type === serverType;
+    return item.preset_key === presetKey;
   });
 }
 
-function get_destination_operation_label(serverType, operationValue) {
-  var option = get_server_type_option(serverType);
+function get_destination_operation_label(presetKey, operationValue) {
+  var option = get_preset_option(presetKey);
   if (!option || !Array.isArray(option.operations) || !option.operations.length) {
     return '';
   }
@@ -31,7 +31,7 @@ function load_destinations(callback) {
       profiles_cache = ret.profiles || [];
       presets_cache = ret.presets || {};
       preset_options_cache = ret.preset_options || [];
-      render_server_type_options();
+      render_preset_options();
       render_server_profile_table();
       render_destination_table();
       if (typeof callback === 'function') callback();
@@ -48,7 +48,7 @@ function render_server_profile_table() {
       var usageCount = destinations_cache.filter(function(destination) {
         return Number(destination.profile_id) === Number(profile.id);
       }).length;
-      var typeLabel = get_server_type_label(profile.server_type);
+      var typeLabel = get_preset_label(profile.preset_key);
       html += '<tr>';
       html += '<td class="text-right">' + profile.id + '</td>';
       html += '<td>' + escapeHtml(typeLabel) + '</td>';
@@ -224,12 +224,12 @@ function render_execution_plan(groupItem) {
     destinations.forEach(function(destination) {
       var destinationId = destination._draft_id || destination.id;
       var order = Number(destination.sort_order == null ? 0 : destination.sort_order);
-      var typeLabel = escapeHtml(get_server_type_label(destination.server_type));
+      var typeLabel = escapeHtml(get_preset_label(destination.preset_key));
       var profileLabel = destination.profile_name
         ? '<div class="small text-muted">' + escapeHtml(destination.profile_name) + '</div>'
         : '';
       var operationLabel = get_destination_operation_label(
-        destination.server_type, destination.operation,
+        destination.preset_key, destination.operation,
       );
       html += '<tr><td><input type="number" min="0" max="1000000" step="1" ' +
         'class="form-control form-control-sm destination-order-input dispatch-order-input" ' +

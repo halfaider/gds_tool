@@ -59,13 +59,13 @@ function run_destination_test(destinationId) {
     })
     : null;
   var testInfo = profile
-    ? DispatchDestinations.resolve(profile.server_type).getTestInfo(profile)
+    ? DispatchDestinations.resolve(profile.preset_key).getTestInfo(profile)
     : {
       target: '',
       note: '선택한 서버 프로필의 연결 설정으로 테스트 요청을 전송합니다.'
     };
   var operationLabel = profile && destination
-    ? get_destination_operation_label(profile.server_type, destination.operation)
+    ? get_destination_operation_label(profile.preset_key, destination.operation)
     : '';
   var target = destination
     ? destination.name + ' (ID: ' + destinationId + ')' +

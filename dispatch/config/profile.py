@@ -4,7 +4,7 @@ from typing import Any
 
 
 PROFILE_RUNTIME_FIELDS = (
-    'server_type',
+    'preset_key',
     'server_config',
     'path_rules',
     'method',

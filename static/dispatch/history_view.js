@@ -168,7 +168,7 @@
       ['PENDING', 'RUNNING'].includes(groupItem.job_status);
     var html = '<tr class="event-detail-action-row" data-action-index="' + actionIndex + '">';
     html += '<td>' + escapeHtml(action.destination_name || ('배포 #' + action.destination_id)) + '</td>';
-    html += '<td>' + escapeHtml(action.server_type || '이전 이력') + '</td>';
+    html += '<td>' + escapeHtml(action.preset_key || '이전 이력') + '</td>';
     html += '<td class="event-detail-action-status">' + (
       action.retry_state
         ? history.view.retryBadge(action.retry_state)

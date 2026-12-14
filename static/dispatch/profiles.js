@@ -25,22 +25,22 @@ function collect_profile_path_rules() {
   return invalidLine ? null : rules;
 }
 
-function render_server_type_options(selectedType) {
-  var select = $('#destination_server_type');
-  var selected = selectedType || select.val() || 'webhook';
+function render_preset_options(selectedPresetKey) {
+  var select = $('#destination_preset_key');
+  var selected = selectedPresetKey || select.val() || 'webhook';
 
   select.empty();
   preset_options_cache.forEach(function(option) {
     $('<option>')
-      .val(option.server_type)
-      .text(option.label || option.server_type)
+      .val(option.preset_key)
+      .text(option.label || option.preset_key)
       .appendTo(select);
   });
   select.val(selected);
 }
 
-function apply_profile_preset(serverType) {
-  var preset = presets_cache[serverType] || {};
+function apply_profile_preset(presetKey) {
+  var preset = presets_cache[presetKey] || {};
   $('#destination_method').val(preset.method || 'POST');
   $('#destination_url_template').val(preset.url_template || '');
   $('#destination_headers_template').val(preset.headers_template || '');
@@ -54,19 +54,19 @@ function apply_profile_preset(serverType) {
     format_profile_path_rule,
   ).join('\n'));
 
-  var implementation = DispatchDestinations.resolve(serverType);
+  var implementation = DispatchDestinations.resolve(presetKey);
   implementation.applyPreset(preset);
   implementation.updateFields();
 }
 
 function open_profile_modal(profile) {
   profile = profile || {};
-  var serverType = profile.server_type || 'webhook';
-  var preset = presets_cache[serverType] || {};
+  var presetKey = profile.preset_key || 'webhook';
+  var preset = presets_cache[presetKey] || {};
   $('#profile_id').val(profile.id || '');
   $('#profile_name').val(profile.name || '');
   $('#profile_description').val(profile.description || '');
-  render_server_type_options(serverType);
+  render_preset_options(presetKey);
 
   $('#destination_method').val(profile.method || preset.method || 'POST');
   $('#destination_url_template').val(
@@ -107,10 +107,10 @@ function open_profile_modal(profile) {
     connection.url || profile.url_template || preset.url_template || ''
   );
 
-  var implementation = DispatchDestinations.resolve(serverType);
+  var implementation = DispatchDestinations.resolve(presetKey);
   implementation.load(profile, preset);
   if (!profile.id) {
-    apply_profile_preset(serverType);
+    apply_profile_preset(presetKey);
   } else {
     implementation.updateFields();
   }
@@ -132,13 +132,13 @@ $('#add_profile_btn').on('click', function() {
   open_profile_modal(null);
 });
 
-$('#destination_server_type').on('change', function() {
+$('#destination_preset_key').on('change', function() {
   apply_profile_preset($(this).val());
 });
 
 $('#save_profile_btn').on('click', function() {
-  var serverType = $('#destination_server_type').val();
-  var implementation = DispatchDestinations.resolve(serverType);
+  var presetKey = $('#destination_preset_key').val();
+  var implementation = DispatchDestinations.resolve(presetKey);
   if (!implementation.validate()) return;
 
   var pathRules = collect_profile_path_rules();
@@ -151,7 +151,7 @@ $('#save_profile_btn').on('click', function() {
     id: $('#profile_id').val() || null,
     name: $('#profile_name').val(),
     description: $('#profile_description').val(),
-    server_type: serverType,
+    preset_key: presetKey,
     method: $('#destination_method').val(),
     url_template: $('#destination_url_template').val(),
     headers_template: $('#destination_headers_template').val(),

@@ -127,10 +127,10 @@ def build_dispatch_event_data(
     }
     for job in latest_job_by_group.values():
         status_jobs_by_id[job.id] = job
+    # 그룹이 삭제되어도 보존된 Job은 이벤트 상태를 판정하는 근거로 유지한다.
     latest_job_statuses = [
         (job.status, job.execution_stage)
         for job in status_jobs_by_id.values()
-        if job.group_id in groups_by_id
     ]
 
     for job in ordered_jobs:
@@ -193,7 +193,17 @@ def build_dispatch_event_data(
         for destination_id in group_step_ids:
             step = all_destinations_by_id.get(destination_id)
             step_logs = logs_by_destination.get(destination_id, [])
-            status = step_logs[-1].status or 'ERROR' if step_logs else 'NOT_RUN'
+            status = (
+                step_logs[-1].status or 'ERROR'
+                if step_logs else 'PENDING'
+            )
+            if (
+                job.status == 'FAILED'
+                and job.current_destination_id == destination_id
+                and not step_logs
+            ):
+                # 로그를 남기기 전에 현재 동작에서 예외가 발생한 경우도 실패로 표시한다.
+                status = 'ERROR'
             details = (
                 [_serialize_dispatch_log(row) for row in step_logs]
                 if include_details else []
@@ -237,8 +247,8 @@ def build_dispatch_event_data(
                 elif job.status == 'RUNNING':
                     retry_state = 'RUNNING'
 
-            if group is not None:
-                latest_action_statuses[(job.group_id, destination_id)] = status
+            # 그룹이 삭제된 이력도 이벤트의 성공·실패 집계에서 제외하지 않는다.
+            latest_action_statuses[(job.group_id, destination_id)] = status
             logged_name = next(
                 (
                     getattr(log_item, 'destination_name', None)
@@ -253,10 +263,10 @@ def build_dispatch_event_data(
                     step.name if step is not None
                     else logged_name or f'동작 #{destination_id}'
                 ),
-                'server_type': (
-                    step.profile.server_type
+                'preset_key': (
+                    step.profile.preset_key
                     if step is not None and getattr(step, 'profile', None)
-                    else getattr(step, 'server_type', None)
+                    else getattr(step, 'preset_key', None)
                     if step is not None else None
                 ),
                 'status': status,
@@ -269,12 +279,11 @@ def build_dispatch_event_data(
             if log_item.destination_id in known_destination_ids:
                 continue
             status = log_item.status or 'ERROR'
-            if group is not None:
-                latest_action_statuses[(job.group_id, log_item.destination_id)] = status
+            latest_action_statuses[(job.group_id, log_item.destination_id)] = status
             actions.append({
                 'destination_id': log_item.destination_id,
                 'destination_name': log_item.destination_name or f'동작 #{log_item.destination_id}',
-                'server_type': None,
+                'preset_key': None,
                 'status': status,
                 'details': (
                     [_serialize_dispatch_log(log_item)] if include_details else []
@@ -341,16 +350,16 @@ def build_dispatch_event_data(
             ), None)
             latest_log = destination_logs[-1]
             status = latest_log.status or 'ERROR'
-            legacy_key = (group_id, destination_id)
-            if group is not None and legacy_key not in latest_action_statuses:
+            legacy_key = (group_id if group_id is not None else 0, destination_id)
+            if legacy_key not in latest_action_statuses:
                 latest_action_statuses[legacy_key] = status
             actions.append({
                 'destination_id': destination_id,
                 'destination_name': latest_log.destination_name or f'동작 #{destination_id}',
-                'server_type': (
-                    destination.profile.server_type
+                'preset_key': (
+                    destination.profile.preset_key
                     if destination and getattr(destination, 'profile', None)
-                    else getattr(destination, 'server_type', None)
+                    else getattr(destination, 'preset_key', None)
                     if destination else None
                 ),
                 'status': status,

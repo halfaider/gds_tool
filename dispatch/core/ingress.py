@@ -272,7 +272,7 @@ def simulate_manual_inject(
             step = {
                 'destination_id': destination['id'],
                 'destination_name': destination['name'],
-                'server_type': destination.get('server_type', 'webhook'),
+                'preset_key': destination.get('preset_key', 'webhook'),
                 'matched': True,
                 'rendered': None,
                 'render_error': None,

@@ -59,7 +59,7 @@ class ModelFPServerProfile(ModelBase):
 
     name = db.Column(db.String(120), nullable=False)
     description = db.Column(db.String(500), default='')
-    server_type = db.Column(db.String(64), nullable=False, index=True)
+    preset_key = db.Column(db.String(64), nullable=False, index=True)
 
     # 연결 URL, 인증 옵션, 서비스별 요청 설정은 프로필에만 저장한다.
     server_config = db.Column(db.JSON, default=dict)
@@ -79,7 +79,7 @@ class ModelFPServerProfile(ModelBase):
         self.updated_time = now
         self.name = ''
         self.description = ''
-        self.server_type = 'webhook'
+        self.preset_key = 'webhook'
         self.server_config = {}
         self.path_rules = []
         self.method = 'POST'

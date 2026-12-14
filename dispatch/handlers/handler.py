@@ -102,7 +102,7 @@ class FPDispatchHandler(
         """Destination 모델을 인증 정보가 제거된 응답 데이터로 변환한다."""
         data = item.as_dict()
         profile = item.profile
-        data['server_type'] = profile.server_type if profile else None
+        data['preset_key'] = profile.preset_key if profile else None
         data['profile_name'] = profile.name if profile else ''
         return data
 

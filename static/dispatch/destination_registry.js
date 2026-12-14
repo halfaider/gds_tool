@@ -27,11 +27,11 @@
     destinationImplementations[destinationUiType] = $.extend({}, baseDestination, implementation || {});
   }
 
-  function getOptions(serverType) {
+  function getOptions(presetKey) {
     return (global.preset_options_cache || []).find(function(item) {
-      return item.server_type === serverType;
+      return item.preset_key === presetKey;
     }) || {
-      server_type: serverType,
+      preset_key: presetKey,
       destination_ui_type: 'default',
       operations: [],
       default_operation: '',
@@ -41,8 +41,8 @@
     };
   }
 
-  function resolve(serverType) {
-    var option = getOptions(serverType);
+  function resolve(presetKey) {
+    var option = getOptions(presetKey);
     return destinationImplementations[option.destination_ui_type] || baseDestination;
   }
 

@@ -32,7 +32,11 @@ from ..destinations.registry import get_dispatcher
 from ..domain.paths import get_folder_buffer_key
 from ..domain.queue import DispatchQueuePolicy
 from ..domain.plan import snapshot_destination_orders
-from ..domain.status import DEDICATED_QUEUE_STAGES, RATE_LIMIT_EXECUTION_STAGE
+from ..domain.status import (
+    DEDICATED_QUEUE_STAGES,
+    DISCORD_QUEUE_RUNNING_STAGE,
+    RATE_LIMIT_EXECUTION_STAGE,
+)
 from ..policies.rate_limit import RETRYABLE_STATUS_CODES, RETRYABLE_STATUSES
 from .buffer import (
     create_buffer_stage_state,
@@ -663,6 +667,18 @@ def _claim_dispatch_job_row(
             ),
             'execution_stage': 'FAILED',
             'attempt_count': recovery_count,
+            'current_destination_id': (
+                job.current_destination_id
+                if job.execution_stage in (
+                    'REQUESTING', DISCORD_QUEUE_RUNNING_STAGE,
+                ) else None
+            ),
+            'action_attempts': (
+                job.action_attempts
+                if job.execution_stage in (
+                    'REQUESTING', DISCORD_QUEUE_RUNNING_STAGE,
+                ) else 0
+            ),
         }, synchronize_session=False)
         if updated:
             P.logger.error(
@@ -1044,7 +1060,29 @@ def finish_dispatch_job(
     """최신 Destination 실행 이력을 반영해 작업을 성공 또는 실패로 종료한다."""
     now = datetime.now()
     with F.app.app_context():
+        job_record = db.session.query(ModelFPDispatchJob).filter(
+            ModelFPDispatchJob.id == job['id'],
+        ).first()
+        previous_execution_stage = (
+            job_record.execution_stage if job_record is not None else None
+        )
+        raw_destination_ids = (
+            job_record.destination_ids
+            if job_record is not None
+            else job.get('destination_ids') or []
+        )
+        expected_destination_ids = {
+            int(destination_id)
+            for destination_id in (raw_destination_ids or [])
+            if (
+                isinstance(destination_id, int)
+                and not isinstance(destination_id, bool)
+                and destination_id > 0
+            )
+        }
+
         destination_failures = []
+        missing_destination_ids = []
         if error is None:
             latest_logs = {}
             log_rows = db.session.query(
@@ -1061,8 +1099,11 @@ def finish_dispatch_job(
                 row for row in latest_logs.values()
                 if row.status != 'SUCCESS'
             ]
+            missing_destination_ids = sorted(
+                expected_destination_ids - set(latest_logs)
+            )
 
-        destination_error = None
+        destination_error_parts = []
         if destination_failures:
             failure_details = ', '.join(
                 '%s (id=%s, status=%s)' % (
@@ -1072,15 +1113,27 @@ def finish_dispatch_job(
                 )
                 for row in destination_failures
             )
-            destination_error = (
+            destination_error_parts.append(
                 f'Destination 실행 실패: {failure_details}'
-            )[:4000]
+            )
+        if missing_destination_ids:
+            destination_error_parts.append(
+                'Destination 실행 결과 누락: '
+                + ', '.join(str(value) for value in missing_destination_ids)
+            )
+        destination_error = '; '.join(destination_error_parts) or None
 
-        failed = error is not None or bool(destination_failures)
+        failed = (
+            error is not None
+            or bool(destination_failures)
+            or bool(missing_destination_ids)
+        )
         last_error = (
             format_dispatch_error('ERROR', error)[:4000]
             if error is not None
-            else destination_error
+            else destination_error[:4000]
+            if destination_error
+            else None
         )
         values = {
             'updated_time': now,
@@ -1091,7 +1144,9 @@ def finish_dispatch_job(
             'completed_time': now,
             'execution_stage': 'FAILED' if failed else 'COMPLETED',
         }
-        if not failed:
+        # 실제 실행 요청 단계에 진입하지 못한 실패는 특정 동작에 귀속하지 않는다.
+        # 다음 동작을 준비하는 중 실패했다면 이전 동작 ID를 남기지 않는다.
+        if not failed or previous_execution_stage != 'REQUESTING':
             values.update({
                 'current_destination_id': None,
                 'action_attempts': 0,

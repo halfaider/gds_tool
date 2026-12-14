@@ -10,7 +10,7 @@ function render_destination_profile_options(selectedProfileId) {
   profiles_cache.forEach(function(profile) {
     $('<option>')
       .val(profile.id)
-      .text(profile.name + ' (' + get_server_type_label(profile.server_type) + ')')
+      .text(profile.name + ' (' + get_preset_label(profile.preset_key) + ')')
       .appendTo(select);
   });
   select.val(selectedProfileId == null ? '' : String(selectedProfileId));
@@ -21,7 +21,7 @@ function render_destination_operation_options(profileId, selectedOperation) {
     return Number(item.id) === Number(profileId);
   });
   var options = profile
-    ? DispatchDestinations.getOptions(profile.server_type)
+    ? DispatchDestinations.getOptions(profile.preset_key)
     : {operations: [], default_operation: ''};
   var operations = options.operations || [];
   var select = $('#destination_operation');
@@ -50,9 +50,9 @@ function get_profile_destination_defaults(profileId) {
   var profile = profiles_cache.find(function(item) {
     return Number(item.id) === Number(profileId);
   });
-  var serverType = profile ? profile.server_type : 'webhook';
-  var preset = presets_cache[serverType] || {};
-  var options = DispatchDestinations.getOptions(serverType);
+  var presetKey = profile ? profile.preset_key : 'webhook';
+  var preset = presets_cache[presetKey] || {};
+  var options = DispatchDestinations.getOptions(presetKey);
   var buffer = preset.buffer || {};
   return {
     timeout: preset.timeout == null ? options.default_timeout : preset.timeout,
@@ -209,7 +209,7 @@ $('#save_destination_btn').on('click', function() {
     id: $('#destination_id').val() || null,
     group_id: $('#destination_group_id').val(),
     profile_id: profileId,
-    server_type: selectedProfile.server_type,
+    preset_key: selectedProfile.preset_key,
     profile_name: selectedProfile.name,
     operation: $('#destination_operation').val() || '',
     enabled: $('#destination_enabled').is(':checked'),

@@ -80,12 +80,15 @@ def prepare_step_request(
     batch_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """요청 단계에 허용된 설정만 기본 요청값에 반영한다."""
-    server_type = str(destination.get('server_type') or '').lower()
-    destination_config = get_destination_config(
-        destination.get('_dispatch_type') or server_type,
-    )
+    preset_key = str(destination.get('preset_key') or '').lower()
+    dispatcher_type = str(
+        destination.get('_dispatch_type') or preset_key or 'http'
+    ).lower()
+    destination_config = get_destination_config(dispatcher_type)
     if step_name not in destination_config.request_steps:
-        raise ValueError(f'지원하지 않는 요청 단계입니다: {server_type}.{step_name}')
+        raise ValueError(
+            f'지원하지 않는 요청 단계입니다: {dispatcher_type}.{step_name}'
+        )
 
     server_config = destination.get('server_config')
     if server_config is None:

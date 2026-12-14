@@ -14,6 +14,7 @@ _MIGRATION_BACKUP_PREFIXES = (
     'before_dispatch_v6_migration',
     'before_dispatch_v6_profile_reset',
     'before_dispatch_v7_migration',
+    'before_dispatch_v7_preset_key_migration',
 )
 _MIGRATION_BACKUP_MODE = 0o600
 _FP_V7_SCHEMA_MARKER = 'profile_reset_v7'
@@ -324,35 +325,113 @@ def _ensure_fp_v7_destination_operation(
     if 'fp_dispatch_server_profile' not in tables:
         return
 
+    profile_columns = _get_sqlite_table_columns(
+        connection, 'fp_dispatch_server_profile',
+    )
+    if 'preset_key' in profile_columns:
+        preset_column = 'preset_key'
+    elif 'server_type' in profile_columns:
+        preset_column = 'server_type'
+    else:
+        raise RuntimeError('서버 프로필에 프리셋 식별자 컬럼이 없습니다.')
+
     cursor = connection.execute(
         "UPDATE fp_dispatch_destination "
         "SET operation = CASE "
         "WHEN profile_id IN ("
         "SELECT id FROM fp_dispatch_server_profile "
-        "WHERE LOWER(TRIM(server_type)) IN ('plex', 'kavita', 'shyni', 'bookoasis')"
+        f"WHERE LOWER(TRIM({preset_column})) IN ('plex', 'kavita', 'shyni', 'bookoasis')"
         ") THEN 'scan' "
         "WHEN profile_id IN ("
         "SELECT id FROM fp_dispatch_server_profile "
-        "WHERE LOWER(TRIM(server_type)) = 'rclone'"
+        f"WHERE LOWER(TRIM({preset_column})) = 'rclone'"
         ") THEN 'refresh' "
         "ELSE 'send' END "
         "WHERE COALESCE(operation, '') IN ('', 'default', 'send')"
     )
     if cursor.rowcount:
         changes.append(
-            f'기존 Destination의 기본 동작을 유형별 동작으로 설정: {cursor.rowcount}건'
+            f'기존 Destination의 기본 동작을 프리셋별 동작으로 설정: {cursor.rowcount}건'
         )
 
     cursor = connection.execute(
         "UPDATE fp_dispatch_destination SET operation = 'scan' "
         "WHERE COALESCE(operation, '') != 'scan' AND profile_id IN ("
         "SELECT id FROM fp_dispatch_server_profile "
-        "WHERE LOWER(TRIM(server_type)) = 'plex'"
+        f"WHERE LOWER(TRIM({preset_column})) = 'plex'"
         ")"
     )
     if cursor.rowcount:
         changes.append(
             f'기존 Plex 실행 동작을 라이브러리 스캔으로 정규화: {cursor.rowcount}건'
+        )
+
+
+def _has_valid_fp_v7_profile_preset_key_index(
+    connection: sqlite3.Connection,
+) -> bool:
+    """서버 프로필의 preset_key 단일 컬럼 인덱스가 ORM 정의와 일치하는지 확인한다."""
+    index_name = 'ix_fp_dispatch_server_profile_preset_key'
+    index = next(
+        (
+            row for row in connection.execute(
+                'PRAGMA index_list("fp_dispatch_server_profile")'
+            )
+            if row[1] == index_name
+        ),
+        None,
+    )
+    if index is None or index[2] != 0 or index[4] != 0:
+        return False
+
+    columns = [
+        row[2]
+        for row in connection.execute(
+            f'PRAGMA index_info("{index_name}")'
+        )
+    ]
+    return columns == ['preset_key']
+
+
+def _ensure_fp_v7_profile_preset_key(
+    connection: sqlite3.Connection,
+    changes: list[str],
+) -> None:
+    """v7 서버 프로필 식별자 컬럼과 인덱스를 preset_key로 통일한다."""
+    columns = _get_sqlite_table_columns(
+        connection, 'fp_dispatch_server_profile',
+    )
+    if 'server_type' in columns and 'preset_key' in columns:
+        raise RuntimeError(
+            '서버 프로필에 server_type과 preset_key가 모두 존재합니다. '
+            '데이터를 임의 병합하지 않고 마이그레이션을 중단합니다.'
+        )
+    if 'server_type' in columns:
+        connection.execute(
+            'ALTER TABLE fp_dispatch_server_profile '
+            'RENAME COLUMN server_type TO preset_key'
+        )
+        changes.append(
+            '컬럼 이름 변경: fp_dispatch_server_profile.server_type → preset_key'
+        )
+    elif 'preset_key' not in columns:
+        raise RuntimeError(
+            '서버 프로필에 마이그레이션할 프리셋 식별자 컬럼이 없습니다.'
+        )
+
+    connection.execute(
+        'DROP INDEX IF EXISTS ix_fp_dispatch_server_profile_server_type'
+    )
+    if not _has_valid_fp_v7_profile_preset_key_index(connection):
+        connection.execute(
+            'DROP INDEX IF EXISTS ix_fp_dispatch_server_profile_preset_key'
+        )
+        connection.execute(
+            'CREATE INDEX ix_fp_dispatch_server_profile_preset_key '
+            'ON fp_dispatch_server_profile (preset_key)'
+        )
+        changes.append(
+            '인덱스 생성: fp_dispatch_server_profile.preset_key'
         )
 
 
@@ -683,7 +762,7 @@ def _reset_fp_v7_dispatch_configuration(
             updated_time DATETIME,
             name VARCHAR(120) NOT NULL,
             description VARCHAR(500) DEFAULT '',
-            server_type VARCHAR(64) NOT NULL,
+            preset_key VARCHAR(64) NOT NULL,
             server_config JSON DEFAULT '{}',
             method VARCHAR(16) DEFAULT 'POST',
             url_template VARCHAR(2048) DEFAULT '',
@@ -745,10 +824,6 @@ def _reset_fp_v7_dispatch_configuration(
         'CREATE INDEX IF NOT EXISTS ix_fp_dispatch_destination_profile_id '
         'ON fp_dispatch_destination (profile_id)'
     )
-    connection.execute(
-        'CREATE INDEX IF NOT EXISTS ix_fp_dispatch_server_profile_server_type '
-        'ON fp_dispatch_server_profile (server_type)'
-    )
 
     cancelled_jobs = 0
     if 'fp_dispatch_job' in tables:
@@ -786,6 +861,20 @@ def _reset_fp_v7_dispatch_configuration(
                 lease_until = NULL,
                 worker_id = NULL,
                 execution_stage = 'FAILED',
+                current_destination_id = CASE
+                    WHEN execution_stage IN (
+                        'REQUESTING', 'DISCORD_QUEUE_RUNNING'
+                    )
+                    THEN current_destination_id
+                    ELSE NULL
+                END,
+                action_attempts = CASE
+                    WHEN execution_stage IN (
+                        'REQUESTING', 'DISCORD_QUEUE_RUNNING'
+                    )
+                    THEN action_attempts
+                    ELSE 0
+                END,
                 last_error = CASE
                     WHEN COALESCE(last_error, '') = '' THEN ?
                     ELSE last_error || char(10) || ?
@@ -961,13 +1050,22 @@ def migrate_fp_v6_to_v7(db_file: str | Path) -> list[str]:
             _get_sqlite_table_columns(connection, 'fp_dispatch_job')
             if 'fp_dispatch_job' in tables else set()
         )
+        profile_columns = (
+            _get_sqlite_table_columns(connection, 'fp_dispatch_server_profile')
+            if 'fp_dispatch_server_profile' in tables else set()
+        )
+        preset_key_index_exists = (
+            'fp_dispatch_server_profile' in tables
+            and _has_valid_fp_v7_profile_preset_key_index(connection)
+        )
         if (
             'fp_destination' not in tables
             and 'fp_dispatch_server_profile' in tables
             and {'profile_id', 'buffer', 'operation'}.issubset(destination_columns)
-            and 'path_rules' in _get_sqlite_table_columns(
-                connection, 'fp_dispatch_server_profile',
-            )
+            and 'preset_key' in profile_columns
+            and 'server_type' not in profile_columns
+            and 'path_rules' in profile_columns
+            and preset_key_index_exists
             and 'path_rules' not in destination_columns
             and 'description' not in destination_columns
             and not (legacy_columns & destination_columns)
@@ -976,17 +1074,31 @@ def migrate_fp_v6_to_v7(db_file: str | Path) -> list[str]:
         ):
             return []
 
+        changes = []
+        if configuration_reset and (
+            'server_type' in profile_columns
+            and 'preset_key' not in profile_columns
+        ):
+            preset_key_backup, preset_key_backup_created = _create_migration_backup(
+                connection, db_path, 'before_dispatch_v7_preset_key_migration',
+            )
+            backup_action = '생성' if preset_key_backup_created else '재사용'
+            changes.append(
+                f'preset_key 컬럼 변경 전 백업 {backup_action}: {preset_key_backup}'
+            )
+
         backup_path, backup_created = _create_migration_backup(
             connection, db_path, 'before_dispatch_v7_migration',
         )
         backup_action = '생성' if backup_created else '재사용'
-        changes = [f'v7 마이그레이션 전 백업 {backup_action}: {backup_path}']
+        changes.append(f'v7 마이그레이션 전 백업 {backup_action}: {backup_path}')
         try:
             connection.execute('BEGIN IMMEDIATE')
             if not configuration_reset:
                 _reset_fp_v7_dispatch_configuration(connection, changes)
             _ensure_fp_v7_destination_order_snapshot(connection, changes)
             _ensure_fp_v7_destination_operation(connection, changes)
+            _ensure_fp_v7_profile_preset_key(connection, changes)
             _ensure_fp_v7_profile_path_rules(connection, changes)
             _ensure_fp_v7_destination_description_removed(connection, changes)
             _ensure_fp_v7_dispatch_buffer_state(connection, changes)
@@ -1017,7 +1129,7 @@ def validate_fp_v7_schema(db_file: str | Path) -> None:
 
     required_columns = {
         'fp_dispatch_server_profile': {
-            'id', 'created_time', 'updated_time', 'name', 'description', 'server_type', 'server_config',
+            'id', 'created_time', 'updated_time', 'name', 'description', 'preset_key', 'server_config',
             'method', 'url_template', 'headers_template', 'params_template',
             'body_type', 'body_template', 'path_rules', 'verify_ssl',
         },
@@ -1165,6 +1277,15 @@ def validate_fp_v7_schema(db_file: str | Path) -> None:
             )
 
         profile_columns = table_columns['fp_dispatch_server_profile']
+        if 'server_type' in profile_columns:
+            raise RuntimeError(
+                'fp_dispatch_server_profile.server_type가 남아 있습니다. '
+                'preset_key 컬럼 마이그레이션을 완료해야 합니다.'
+            )
+        if not _has_valid_fp_v7_profile_preset_key_index(connection):
+            raise RuntimeError(
+                'fp_dispatch_server_profile.preset_key 인덱스가 없거나 컬럼 구성이 올바르지 않습니다.'
+            )
         if profile_columns['path_rules'][3] != 1:
             raise RuntimeError(
                 'fp_dispatch_server_profile.path_rules가 NOT NULL이 아닙니다.'

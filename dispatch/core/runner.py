@@ -18,6 +18,50 @@ from ..domain.metadata import normalize_event_item
 from ..config.profile import resolve_destination_config
 
 
+def _build_dispatch_execution_failure_log(
+    dispatcher: Any,
+    destination_config: dict[str, Any],
+    error: Exception,
+    fp_item_id: int | None = None,
+    item_data: dict[str, Any] | None = None,
+    raw_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """요청 실행 중 예외가 발생한 동작의 실패 로그를 구성한다."""
+    try:
+        failure_fields = dispatcher.get_failure_log_fields(destination_config)
+    except Exception:
+        failure_fields = {}
+
+    item_snapshot = dict(item_data or {})
+    try:
+        local_path = dispatcher.get_event_local_path(
+            destination_config, item_snapshot,
+        )
+    except Exception:
+        local_path = None
+
+    return {
+        'fp_item_id': fp_item_id,
+        'gds_path': item_snapshot.get('gds_path'),
+        'local_path': local_path,
+        'scan_mode': item_snapshot.get('scan_mode'),
+        'context_data': {
+            'item': item_snapshot,
+            'raw': raw_data if isinstance(raw_data, dict) else {},
+        },
+        'destination_id': destination_config.get('id'),
+        'destination_name': destination_config.get('name') or '',
+        **failure_fields,
+        'status': 'ERROR',
+        'status_code': None,
+        'request_headers': '{}',
+        'request_body': '',
+        'response_data': '',
+        'error_message': format_dispatch_error('ERROR', error),
+        'elapsed_ms': 0,
+    }
+
+
 def run_single_dispatch(
     fp_item_id: int | None, destination_id: int,
     item_override: dict[str, Any] | None = None,
@@ -94,19 +138,34 @@ def run_single_dispatch(
                 reason=reason,
             )
 
+    default_timeout = get_default_timeout()
+
     if job_id is not None and not worker_dispatch:
         set_dispatch_job_progress(
             job_id, worker_id, destination_id, 'REQUESTING',
         )
 
-    log_data = dispatcher.execute(
-        destination_dict,
-        item_dict,
-        raw_snapshot,
-        default_timeout=get_default_timeout(),
-    )
-
-    dispatcher.apply_rate_limit(destination_id, log_data, attempt)
+    try:
+        log_data = dispatcher.execute(
+            destination_dict,
+            item_dict,
+            raw_snapshot,
+            default_timeout=default_timeout,
+        )
+        dispatcher.apply_rate_limit(destination_id, log_data, attempt)
+    except Exception as exc:
+        P.logger.exception(
+            'Destination execution failed: destination_id=%s',
+            destination_id,
+        )
+        log_data = _build_dispatch_execution_failure_log(
+            dispatcher,
+            destination_dict,
+            exc,
+            fp_item_id=fp_item_id,
+            item_data=item_dict,
+            raw_data=raw_snapshot,
+        )
 
     if log_data.get('rate_limited'):
         retry_after = float(log_data.get('retry_after') or 1.0)
@@ -226,20 +285,22 @@ def run_buffered_dispatch_batch(
             'Buffered destination execution failed: destination_id=%s folder="%s"',
             destination_id, folder_key,
         )
-        failure_fields = dispatcher.get_failure_log_fields(destination_dict)
-        log_results = [{
-            'status': 'ERROR',
-            'status_code': None,
-            **failure_fields,
-            'request_headers': '{}',
-            'request_body': '',
-            'response_data': '',
-            'error_message': format_dispatch_error('ERROR', exc),
-            'elapsed_ms': 0,
-        } for _ in events]
+        failure_log = _build_dispatch_execution_failure_log(
+            dispatcher, destination_dict, exc,
+        )
+        log_results = [dict(failure_log) for _ in events]
 
-    for log_data in log_results:
-        dispatcher.apply_rate_limit(destination_id, log_data, attempt)
+    for index, log_data in enumerate(log_results):
+        try:
+            dispatcher.apply_rate_limit(destination_id, log_data, attempt)
+        except Exception as exc:
+            P.logger.exception(
+                'Buffered destination rate-limit processing failed: destination_id=%s',
+                destination_id,
+            )
+            log_results[index] = _build_dispatch_execution_failure_log(
+                dispatcher, destination_dict, exc,
+            )
 
     for job, event, log_data in zip(jobs, events, log_results):
         log_data.update({

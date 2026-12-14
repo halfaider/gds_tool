@@ -175,6 +175,31 @@ plex:
   body_template: ""
   timeout: 60
 
+plex_mate:
+  label: Plex Mate
+  dispatcher_type: http
+  method: POST
+  url_template: ""
+  headers_template: |
+    {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Accept": "application/json"
+    }
+  params_template: ""
+  body_type: form
+  body_template: |
+    {
+      "apikey": "YOUR_FLASKFARM_API_KEY",
+      "target": {{ local_path | tojson }},
+      "mode": {{ scan_mode | tojson }}
+    }
+  timeout: 10
+  rate_limit_count: 0
+  rate_limit_period: 1
+  buffer:
+    strategy: batch
+    interval: 0
+
 stash:
   label: Stash
   dispatcher_type: http

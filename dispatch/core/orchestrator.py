@@ -214,6 +214,7 @@ def _run_batch_destination_action(
     retry_counts: dict[int, int],
     worker_id: str,
     buffer_enabled: bool,
+    update_progress: bool = False,
 ) -> tuple[dict[int, dict[str, Any]], list[DispatchDeferred], list[tuple[int, Exception]]]:
     """실행 동작 하나의 배치 또는 개별 이벤트 실행 결과를 수집한다."""
     results = {}
@@ -244,7 +245,7 @@ def _run_batch_destination_action(
                     destination_id,
                     retry_count=max(retry_counts.values(), default=0),
                     worker_id=worker_id,
-                    update_progress=False,
+                    update_progress=update_progress,
                 )
             if any(result is None for result in batch_results):
                 raise RuntimeError(
@@ -271,7 +272,7 @@ def _run_batch_destination_action(
                     job_id=job['id'],
                     worker_id=worker_id,
                     retry_count=retry_counts.get(int(job['id']), 0),
-                    worker_dispatch=True,
+                    worker_dispatch=not update_progress,
                 )
             if result is None:
                 raise RuntimeError(
@@ -295,6 +296,11 @@ def run_dispatch_group_batch(
 
     first_job = jobs[0]
     group_id = int(first_job['group_id'])
+    # 이전 실행 계획의 Destination ID가 새 단계의 준비 실패에 남지 않도록 초기화한다.
+    for job in jobs:
+        set_dispatch_job_progress(
+            job.get('id'), worker_id, None, 'GROUP',
+        )
     destinations = _resolve_group_destinations(
         group_id, first_job.get('destination_ids'),
     )
@@ -333,6 +339,12 @@ def run_dispatch_group_batch(
     stopped_job_ids = set()
     batch_errors: dict[int, Exception] = {}
     for plan_group in plan:
+        # 이전 순서의 마지막 동작 ID를 현재 순서의 준비 오류로 오인하지 않는다.
+        for job in jobs:
+            if int(job['id']) not in stopped_job_ids:
+                set_dispatch_job_progress(
+                    job.get('id'), worker_id, None, 'GROUP',
+                )
         plan_group_failed_job_ids = set()
         deferred = []
         target_specs = []
@@ -468,6 +480,7 @@ def run_dispatch_group_batch(
                         spec['retry_counts'],
                         worker_id,
                         spec['buffer_enabled'],
+                        len(target_specs) == 1,
                     ): spec
                     for spec in target_specs
                 }
@@ -515,6 +528,7 @@ def run_dispatch_group_batch(
                     spec['retry_counts'],
                     worker_id,
                     spec['buffer_enabled'],
+                    True,
                 )
             )
             deferred.extend(step_deferred)
@@ -566,6 +580,10 @@ def run_dispatch_group(
     action_attempts: int = 0,
 ) -> list[dict[str, Any]]:
     """그룹의 실행 계획을 처리하고 병렬 동작의 미완료 작업부터 재개한다."""
+    if job_id is not None:
+        # 기존 재개 위치는 인자로 보존하고, 준비 과정에서의 오류가 과거 동작에
+        # 귀속되지 않도록 DB 진행 위치만 초기화한다.
+        set_dispatch_job_progress(job_id, worker_id, None, 'GROUP')
     destinations = _resolve_group_destinations(group_id, destination_ids)
     plan = _build_plan(destinations, destination_orders, start_destination_id)
 
@@ -593,6 +611,9 @@ def run_dispatch_group(
     results = []
     presets = get_destination_presets()
     for plan_group in plan:
+        if job_id is not None:
+            # 이전 순서의 마지막 동작 ID를 다음 순서의 준비 오류로 오인하지 않는다.
+            set_dispatch_job_progress(job_id, worker_id, None, 'GROUP')
         plan_group_destinations = plan_group['destinations']
         active_destinations = []
         plan_group_failed = False

@@ -71,19 +71,20 @@ def register_destination_config(
 def get_destination_ui_options(
     presets: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """YAML 프리셋 선언 순서대로 유형 선택 항목과 UI 기본값을 반환한다."""
+    """YAML 프리셋 선언 순서대로 선택 항목과 UI 기본값을 반환한다."""
     options = [
         {
-            'server_type': server_type,
-            'label': config.get('label') or server_type,
+            'preset_key': preset_key,
+            'label': preset.get('label') or preset_key,
         }
-        for server_type, config in presets.items()
+        for preset_key, preset in presets.items()
     ]
 
     for option in options:
-        server_type = option['server_type']
-        preset = presets.get(server_type, {})
-        config = get_destination_config(server_type, preset)
+        preset_key = option['preset_key']
+        preset = presets.get(preset_key, {})
+        dispatcher_type = str(preset.get('dispatcher_type') or 'http')
+        config = get_destination_config(dispatcher_type, preset)
         buffer = preset.get('buffer')
         buffer = buffer if isinstance(buffer, dict) else {}
 

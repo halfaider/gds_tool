@@ -107,24 +107,24 @@ def validate_server_presets(
 
     valid_presets: dict[str, dict[str, Any]] = {}
     invalid_entries: dict[str, str] = {}
-    for server_type, preset in presets.items():
+    for preset_key, preset in presets.items():
         try:
-            validate_destination_preset(server_type, preset)
+            validate_destination_preset(preset)
         except (TypeError, ValueError) as exc:
             error_message = str(exc)
-            invalid_entries[server_type] = error_message
-            if _REPORTED_PRESET_ERRORS.get(server_type) != error_message:
+            invalid_entries[preset_key] = error_message
+            if _REPORTED_PRESET_ERRORS.get(preset_key) != error_message:
                 logger.error(
-                    'Destination 프리셋을 등록하지 않습니다: server_type=%s error=%s',
-                    server_type, error_message,
+                    '서버 프리셋을 등록하지 않습니다: preset_key=%s error=%s',
+                    preset_key, error_message,
                 )
-                _REPORTED_PRESET_ERRORS[server_type] = error_message
+                _REPORTED_PRESET_ERRORS[preset_key] = error_message
             continue
-        valid_presets[server_type] = preset
+        valid_presets[preset_key] = preset
 
-    for server_type in tuple(_REPORTED_PRESET_ERRORS):
-        if server_type not in invalid_entries:
-            _REPORTED_PRESET_ERRORS.pop(server_type, None)
+    for preset_key in tuple(_REPORTED_PRESET_ERRORS):
+        if preset_key not in invalid_entries:
+            _REPORTED_PRESET_ERRORS.pop(preset_key, None)
 
     return DestinationPresetMap(valid_presets, invalid_entries)
 

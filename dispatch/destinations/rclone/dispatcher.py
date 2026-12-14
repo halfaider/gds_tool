@@ -128,8 +128,9 @@ def _post_rclone_vfs(
     destination_dict = dict(
         destination_dict
         or getattr(request_data, 'destination_dict', None)
-        or {'server_type': 'rclone'}
+        or {'preset_key': 'rclone'}
     )
+    destination_dict.setdefault('_dispatch_type', 'rclone')
     item_dict = dict(item_dict or getattr(request_data, 'item_dict', None) or {})
     request_payload = dict(request_data)
     request_headers = {'Content-Type': 'application/json'}

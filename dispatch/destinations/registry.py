@@ -26,7 +26,6 @@ DISPATCHER_REGISTRY: dict[str, type[BaseDispatcher]] = {
 
 
 def validate_destination_preset(
-    server_type: str,
     preset: dict[str, Any],
 ) -> str:
     """Destination 프리셋의 Dispatcher와 설정 구현체 등록 여부를 검증한다."""
@@ -54,20 +53,20 @@ def get_dispatcher(
     presets: dict[str, dict[str, Any]],
 ) -> BaseDispatcher:
     """검증된 Destination 프리셋에 해당하는 Dispatcher를 반환한다."""
-    server_type = str(destination.get('server_type') or 'webhook').strip().lower()
+    preset_key = str(destination.get('preset_key') or 'webhook').strip().lower()
     invalid_presets = getattr(presets, 'invalid_entries', {})
-    if server_type in invalid_presets:
+    if preset_key in invalid_presets:
         raise ValueError(
-            f'유효하지 않은 Destination 프리셋입니다: '
-            f'{server_type} ({invalid_presets[server_type]})'
+            f'유효하지 않은 서버 프리셋입니다: '
+            f'{preset_key} ({invalid_presets[preset_key]})'
         )
-    if server_type not in presets:
+    if preset_key not in presets:
         raise ValueError(
-            f'등록되지 않은 Destination 프리셋 유형입니다: {server_type}'
+            f'등록되지 않은 서버 프리셋입니다: {preset_key}'
         )
 
-    preset = presets[server_type]
-    dispatcher_type = validate_destination_preset(server_type, preset)
+    preset = presets[preset_key]
+    dispatcher_type = validate_destination_preset(preset)
     destination['_dispatch_type'] = dispatcher_type
     dispatcher_class = DISPATCHER_REGISTRY[dispatcher_type]
     return dispatcher_class()

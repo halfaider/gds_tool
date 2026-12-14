@@ -16,7 +16,7 @@ from ..persistence.transaction import write_transaction_scope
 from ..config.destination import (
     normalize_buffer_settings,
     normalize_destination_path_rules,
-    normalize_destination_type,
+    normalize_preset_key,
 )
 from ..destinations.config import get_destination_config
 from ..config.presets import get_destination_presets
@@ -335,21 +335,21 @@ class DispatchSettingsHandlerMixin:
             if profile is None:
                 return {'ret': 'warning', 'msg': '서버 프로필을 찾을 수 없습니다.'}
 
-            raw_server_type = payload.get('server_type')
+            raw_preset_key = payload.get('preset_key')
             if (
-                raw_server_type is None
+                raw_preset_key is None
                 or (
-                    isinstance(raw_server_type, str)
-                    and not raw_server_type.strip()
+                    isinstance(raw_preset_key, str)
+                    and not raw_preset_key.strip()
                 )
             ):
-                raw_server_type = profile.server_type if profile_id else None
+                raw_preset_key = profile.preset_key if profile_id else None
             try:
-                server_type = normalize_destination_type(raw_server_type)
+                preset_key = normalize_preset_key(raw_preset_key)
             except ValueError as exc:
                 return {'ret': 'warning', 'msg': str(exc)}
 
-            if profile_id and profile.server_type != server_type:
+            if profile_id and profile.preset_key != preset_key:
                 usage_count = db.session.query(ModelFPDestination.id).filter(
                     ModelFPDestination.profile_id == profile_id,
                 ).count()
@@ -357,29 +357,30 @@ class DispatchSettingsHandlerMixin:
                     return {
                         'ret': 'warning',
                         'msg': (
-                            '사용 중인 서버 프로필의 유형은 변경할 수 없습니다. '
+                            '사용 중인 서버 프로필의 프리셋은 변경할 수 없습니다. '
                             '새 프로필을 만들고 실행 동작에 다시 할당하세요.'
                         ),
                     }
 
             server_presets = get_destination_presets()
             invalid_entries = getattr(server_presets, 'invalid_entries', {})
-            if server_type in invalid_entries:
+            if preset_key in invalid_entries:
                 return {
                     'ret': 'danger',
-                    'msg': f'서버 프로필 유형이 유효하지 않습니다: {invalid_entries[server_type]}',
+                    'msg': f'서버 프리셋이 유효하지 않습니다: {invalid_entries[preset_key]}',
                 }
-            if server_type not in server_presets:
+            if preset_key not in server_presets:
                 return {
                     'ret': 'warning',
-                    'msg': f'등록되지 않은 서버 프로필 유형입니다: {server_type}',
+                    'msg': f'등록되지 않은 서버 프리셋입니다: {preset_key}',
                 }
 
-            preset = server_presets[server_type]
-            destination_config = get_destination_config(server_type, preset)
+            preset = server_presets[preset_key]
+            dispatcher_type = str(preset.get('dispatcher_type') or 'http')
+            destination_config = get_destination_config(dispatcher_type, preset)
             previous_profile = profile.as_dict() if profile_id else {}
-            same_profile_type = bool(
-                profile_id and profile.server_type == server_type
+            same_preset_key = bool(
+                profile_id and profile.preset_key == preset_key
             )
             previous_server_config = previous_profile.get('server_config')
             previous_server_config = (
@@ -400,18 +401,18 @@ class DispatchSettingsHandlerMixin:
                         raw_request_settings[field] = restore_sensitive_template(
                             raw_request_settings[field],
                             previous_request_settings.get(field)
-                            if same_profile_type else '',
+                            if same_preset_key else '',
                         )
 
             settings_payload = dict(payload)
             settings_payload['url_template'] = restore_sensitive_url(
                 str(payload.get('url_template') or '')[:2048],
-                previous_profile.get('url_template') if same_profile_type else '',
+                previous_profile.get('url_template') if same_preset_key else '',
             )
             for field in ('headers_template', 'params_template', 'body_template'):
                 settings_payload[field] = restore_sensitive_template(
                     payload.get(field),
-                    previous_profile.get(field) if same_profile_type else '',
+                    previous_profile.get(field) if same_preset_key else '',
                 )
             if not isinstance(raw_request_settings, dict):
                 raw_request_settings = {}
@@ -425,7 +426,7 @@ class DispatchSettingsHandlerMixin:
             if isinstance(server_config_payload, dict):
                 server_config_payload = restore_sanitized_server_config(
                     server_config_payload,
-                    previous_server_config if same_profile_type else {},
+                    previous_server_config if same_preset_key else {},
                 )
                 connection = server_config_payload.get('connection')
                 if isinstance(connection, dict):
@@ -436,7 +437,7 @@ class DispatchSettingsHandlerMixin:
                     )
                     connection['url'] = restore_sensitive_url(
                         connection.get('url'),
-                        old_connection.get('url') if same_profile_type else '',
+                        old_connection.get('url') if same_preset_key else '',
                     )
                     server_config_payload['connection'] = connection
                 settings_payload['server_config'] = server_config_payload
@@ -449,7 +450,7 @@ class DispatchSettingsHandlerMixin:
                 if raw_path_rules is None:
                     raw_path_rules = (
                         previous_profile.get('path_rules')
-                        if same_profile_type
+                        if same_preset_key
                         else preset.get('path_rules')
                     )
                 path_rules = (
@@ -476,7 +477,7 @@ class DispatchSettingsHandlerMixin:
 
             profile.name = name
             profile.description = str(payload.get('description') or '')[:500]
-            profile.server_type = server_type
+            profile.preset_key = preset_key
             profile.server_config = server_config
             profile.path_rules = path_rules
             profile.method = normalized.get('method') or 'POST'
@@ -582,18 +583,18 @@ class DispatchSettingsHandlerMixin:
                 }
 
             presets = get_destination_presets()
-            preset = presets.get(profile.server_type)
+            preset = presets.get(profile.preset_key)
             if preset is None:
                 return {
                     'ret': 'warning',
-                    'msg': f'등록되지 않은 서버 프로필 유형입니다: {profile.server_type}',
+                    'msg': f'등록되지 않은 서버 프리셋입니다: {profile.preset_key}',
                 }
+            dispatcher_type = str(preset.get('dispatcher_type') or 'http')
             destination_config = get_destination_config(
-                profile.server_type, preset,
+                dispatcher_type, preset,
             )
             try:
                 buffer_settings = normalize_buffer_settings(
-                    profile.server_type,
                     payload.get('buffer'),
                     destination_config=destination_config,
                     preset=preset,
