@@ -14,7 +14,7 @@ from ..persistence.models import (
 from ...setup import F, P, db
 from .history_data import build_dispatch_event_data
 from ..persistence.history_query import build_dispatch_event_status_filters
-from .payload import parse_json_object, parse_positive_integer_ids
+from .payload import parse_integer, parse_json_object, parse_positive_integer_ids
 
 
 def _parse_event_ids(value: Any) -> list[int]:
@@ -146,7 +146,7 @@ def _load_dispatch_event_settings(
     dict[int, ModelFPDispatchGroup],
     dict[int, list[ModelFPDestination]],
 ]:
-    """페이지의 실행 이력에서 참조하는 Group·Destination만 조회한다."""
+    """요청한 실행 이력에서 참조하는 Group·Destination만 조회한다."""
     destination_ids, fallback_group_ids, group_ids = (
         _get_dispatch_context_ids(jobs, logs)
     )
@@ -192,7 +192,7 @@ def _load_dispatch_event_context(
     dict[int, ModelFPDispatchGroup],
     dict[int, list[ModelFPDestination]],
 ]:
-    """페이지 이벤트가 참조하는 Job·Log·설정 데이터만 배치 조회한다."""
+    """요청 이벤트가 참조하는 Job·Log·설정 데이터만 배치 조회한다."""
     jobs, logs = _load_dispatch_event_records(event_ids)
     groups_by_id, destinations_by_group = _load_dispatch_event_settings(
         jobs, logs,
@@ -355,8 +355,9 @@ class DispatchHistoryHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """사용자가 요청한 필터 기준으로 실행 이력 목록을 새로 조회한다."""
-        page = max(1, int(arg1 or 1))
-        requested_per_page = int(arg2 or 10)
+        parsed_page = parse_integer(arg1)
+        page = max(1, parsed_page or 1)
+        requested_per_page = parse_integer(arg2)
         per_page = (
             requested_per_page
             if requested_per_page in (10, 20, 50, 100)
@@ -512,26 +513,13 @@ class DispatchHistoryHandlerMixin:
             item = ModelFPItem.get_by_id(event_id)
             if item is None or item.dispatch_status == 'DELETED':
                 return {'ret': 'warning', 'msg': 'GDS 변경 이력을 찾을 수 없습니다.'}
-            jobs = db.session.query(ModelFPDispatchJob).filter(
-                ModelFPDispatchJob.fp_item_id == event_id
-            ).order_by(ModelFPDispatchJob.id).all()
-            logs = db.session.query(ModelFPDispatchLog).filter(
-                ModelFPDispatchLog.fp_item_id == event_id
-            ).order_by(ModelFPDispatchLog.id).all()
-            groups_by_id = {
-                group.id: group
-                for group in db.session.query(ModelFPDispatchGroup).all()
-            }
-            destinations_by_group = {}
-            for destination in db.session.query(ModelFPDestination).order_by(
-                ModelFPDestination.group_id,
-                ModelFPDestination.sort_order,
-                ModelFPDestination.id,
-            ).all():
-                destinations_by_group.setdefault(destination.group_id, []).append(
-                    destination
-                )
+            context = _load_dispatch_event_context([event_id])
+            jobs_by_event, logs_by_event, groups_by_id, destinations_by_group = context
             event_data = build_dispatch_event_data(
-                item, jobs, logs, groups_by_id, destinations_by_group,
+                item,
+                jobs_by_event.get(event_id, []),
+                logs_by_event.get(event_id, []),
+                groups_by_id,
+                destinations_by_group,
             )
         return {'ret': 'success', 'data': event_data}

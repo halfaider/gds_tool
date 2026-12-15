@@ -12,6 +12,9 @@ import requests
 
 from ..utils import MAX_LOG_TEXT_BYTES, truncate_text
 
+
+MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
+
 __all__ = [
     'mask_sensitive_headers',
     'mask_sensitive_url',
@@ -700,13 +703,20 @@ def request_json(
     response = requester(method, url, **kwargs)
     try:
         status_code = int(response.status_code)
-        response_text = read_response_limited(response)
+        response_body = read_response_limited(
+            response, max_bytes=MAX_JSON_RESPONSE_BYTES,
+        )
+        if response_body.endswith('\n...[truncated]'):
+            raise ValueError(
+                'JSON API 응답이 허용 크기(16 MiB)를 초과했습니다.'
+            )
+        response_text = truncate_text(response_body)
         response_headers = {
             str(key): str(value)
             for key, value in (getattr(response, 'headers', None) or {}).items()
         }
         try:
-            response_json = json.loads(response_text)
+            response_json = json.loads(response_body)
         except (TypeError, ValueError):
             response_json = {}
         if not isinstance(response_json, (dict, list)):

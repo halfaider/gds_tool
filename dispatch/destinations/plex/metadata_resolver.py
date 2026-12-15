@@ -175,6 +175,19 @@ def _matches_title_aliases(item: dict[str, Any], title: str) -> bool:
     )
 
 
+def _filter_by_year(
+    candidates: list[dict[str, Any]], year: str,
+) -> list[dict[str, Any]]:
+    """검색 후보에서 지정 연도를 우선하고 연도 정보가 없는 후보만 보완한다."""
+    exact_matches = [
+        item for item in candidates
+        if str(item.get('year') or '') == year
+    ]
+    return exact_matches or [
+        item for item in candidates if not item.get('year')
+    ]
+
+
 def _path_is_under(file_path: str, directory: str, module: Any) -> bool:
     """파일 경로가 지정한 디렉터리 아래에 있는지 확인한다."""
     candidate = _normalize_path(file_path, module)
@@ -554,6 +567,21 @@ class PlexMetadataResolver:
             start += len(page_items)
         return _deduplicate_items(results)
 
+    def _search_autocomplete_items(
+        self, section_id: str, title: str, target_type: str,
+    ) -> list[dict[str, Any]]:
+        """지정 라이브러리와 미디어 유형에서 제목 자동완성 후보를 반환한다."""
+        type_code = TYPE_CODES.get(target_type)
+        if type_code is None:
+            raise ValueError(
+                f'자동완성을 지원하지 않는 Plex 유형입니다: {target_type}'
+            )
+        payload = self._request(
+            f'/library/sections/{quote(str(section_id), safe="")}/autocomplete',
+            params={'title.query': title, 'type': type_code},
+        )
+        return _deduplicate_items(_get_entries(payload))
+
     def _search_hub_items(
         self, section_id: str, title: str, target_type: str,
     ) -> list[dict[str, Any]]:
@@ -582,15 +610,18 @@ class PlexMetadataResolver:
                 candidates.extend(_as_list(hub.get(tag)))
         return _deduplicate_items(candidates)
 
-    def _load_hub_candidates(
-        self, section_id: str, title: str, target_type: str,
+    def _load_candidates(
+        self,
+        candidates: list[dict[str, Any]],
+        section_id: str,
+        title: str,
+        target_type: str,
+        allow_original_title: bool = False,
     ) -> list[dict[str, Any]]:
-        """Search Hub 후보를 상세 조회해 미디어 유형·섹션·제목을 검증한다."""
-        candidates = []
+        """검색 후보의 유형·라이브러리·제목을 상세 객체로 검증한다."""
+        results = []
         seen_rating_keys = set()
-        for candidate in self._search_hub_items(
-            section_id, title, target_type,
-        ):
+        for candidate in candidates:
             candidate_section = str(candidate.get('librarySectionID') or '')
             if candidate_section and candidate_section != str(section_id):
                 continue
@@ -599,10 +630,14 @@ class PlexMetadataResolver:
                 continue
 
             original_title_match = (
-                str(candidate.get('reason') or '').casefold()
+                allow_original_title
+                and str(candidate.get('reason') or '').casefold()
                 == 'originaltitle'
             )
-            if not _matches_title_aliases(candidate, title) and not original_title_match:
+            if (
+                not _matches_title_aliases(candidate, title)
+                and not original_title_match
+            ):
                 continue
 
             rating_key = _get_rating_key(candidate)
@@ -617,10 +652,42 @@ class PlexMetadataResolver:
             )
             if item_section != str(section_id):
                 continue
-            if not _matches_title_aliases(item, title) and not original_title_match:
+            if (
+                not _matches_title_aliases(item, title)
+                and not original_title_match
+            ):
                 continue
-            candidates.append(item)
-        return candidates
+            results.append(item)
+        return results
+
+    def _load_autocomplete_candidates(
+        self, section_id: str, title: str, target_type: str,
+    ) -> list[dict[str, Any]]:
+        """자동완성 후보를 상세 조회해 정확한 대상만 반환한다."""
+        return self._load_candidates(
+            self._search_autocomplete_items(section_id, title, target_type),
+            section_id, title, target_type,
+        )
+
+    def _load_hub_candidates(
+        self, section_id: str, title: str, target_type: str,
+    ) -> list[dict[str, Any]]:
+        """Search Hub 후보를 상세 조회해 원제목 검색까지 검증한다."""
+        return self._load_candidates(
+            self._search_hub_items(section_id, title, target_type),
+            section_id, title, target_type, allow_original_title=True,
+        )
+
+    def _load_search_candidates(
+        self, section_id: str, title: str, target_type: str,
+    ) -> list[dict[str, Any]]:
+        """자동완성을 우선 사용하고 정확한 후보가 없을 때만 Search Hub를 조회한다."""
+        candidates = self._load_autocomplete_candidates(
+            section_id, title, target_type,
+        )
+        if candidates:
+            return candidates
+        return self._load_hub_candidates(section_id, title, target_type)
 
     def _load_item(self, rating_key: str) -> dict[str, Any]:
         """ratingKey 상세 객체를 조회한다."""
@@ -652,19 +719,19 @@ class PlexMetadataResolver:
         folder_name: str,
     ) -> dict[str, Any]:
         """Plex 검색 결과를 제목·연도·라이브러리 기준으로 검증해 Show를 확정한다."""
-        candidates = self._load_hub_candidates(
+        year_match = re.search(r'\b(19|20)\d{2}\b', folder_name)
+        year = year_match.group(0) if year_match else ''
+        candidates = self._load_autocomplete_candidates(
             section_id, show_title, 'show',
         )
-        year_match = re.search(r'\b(19|20)\d{2}\b', folder_name)
-        if year_match:
-            year = year_match.group(0)
-            year_candidates = [
-                item for item in candidates
-                if str(item.get('year') or '') == year
-            ]
-            candidates = year_candidates or [
-                item for item in candidates if not item.get('year')
-            ]
+        if year:
+            candidates = _filter_by_year(candidates, year)
+        if not candidates:
+            candidates = self._load_hub_candidates(
+                section_id, show_title, 'show',
+            )
+            if year:
+                candidates = _filter_by_year(candidates, year)
         return _select_unique(
             candidates, f'Show "{show_title}"',
         )
@@ -731,9 +798,13 @@ class PlexMetadataResolver:
         self, section_id: str, title: str, target_path: str, module: Any,
     ) -> dict[str, Any]:
         """영화 제목 검색 결과 중 실제 미디어 경로가 일치하는 항목을 반환한다."""
-        candidates = self._load_hub_candidates(
+        candidates = self._load_autocomplete_candidates(
             section_id, title, 'movie',
         )
+        if not candidates:
+            candidates = self._load_hub_candidates(
+                section_id, title, 'movie',
+            )
         matches = _filter_by_media_path(
             candidates, target_path, 'movie', module,
         )
@@ -743,7 +814,7 @@ class PlexMetadataResolver:
         self, section_id: str, title: str,
     ) -> dict[str, Any]:
         """아티스트 제목이 정확히 일치하는 Artist를 반환한다."""
-        candidates = self._load_hub_candidates(
+        candidates = self._load_search_candidates(
             section_id, title, 'artist',
         )
         return _select_unique(candidates, f'Artist "{title}"')
@@ -773,19 +844,24 @@ class PlexMetadataResolver:
         self, section_id: str, artist_name: str, album_name: str,
     ) -> dict[str, Any]:
         """앨범 제목과 상위 Artist를 함께 비교해 Album을 유일하게 찾는다."""
-        candidates = self._load_hub_candidates(
+        candidates = self._load_autocomplete_candidates(
             section_id, album_name, 'album',
         )
         normalized_artist = _normalized_title(artist_name)
-        normalized_album = _normalized_title(album_name)
         matches = [
             item for item in candidates
-            if (
-                _normalized_title(str(item.get('parentTitle') or ''))
-                == normalized_artist
-                and _matches_title_aliases(item, album_name)
-            )
+            if _normalized_title(str(item.get('parentTitle') or ''))
+            == normalized_artist
         ]
+        if not matches:
+            candidates = self._load_hub_candidates(
+                section_id, album_name, 'album',
+            )
+            matches = [
+                item for item in candidates
+                if _normalized_title(str(item.get('parentTitle') or ''))
+                == normalized_artist
+            ]
         return _select_unique(matches, f'Album "{album_name}"')
 
     def _resolve_track(

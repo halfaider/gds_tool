@@ -584,7 +584,7 @@ class PlexDispatcher(BaseDispatcher):
             return {
                 'section_lookup': {
                     **lookup_preview,
-                    'selection': '라이브러리 위치 확인 후 Search Hub로 ratingKey 검색',
+                    'selection': '라이브러리 범위 자동완성 우선 검색, 미검색 시 Search Hub 원제목 fallback',
                 },
                 'scan': {
                     'skipped': True,
