@@ -4,6 +4,7 @@ import hashlib
 import ntpath
 import posixpath
 import re
+import unicodedata
 from dataclasses import asdict, dataclass
 from typing import Any
 from urllib.parse import quote
@@ -31,6 +32,13 @@ TYPE_CODES = {
 SEARCH_PAGE_SIZE = 200
 SEARCH_HUB_LIMIT = 100
 MAX_SEARCH_RESULTS = 5000
+RESOLVER_REVISION = '20261216-dispatch-plex-tv-file-filter-01'
+TV_TARGET_KEY_FIELDS = {
+    'show': 'grandparentRatingKey',
+    'season': 'parentRatingKey',
+    'episode': 'ratingKey',
+}
+TV_EPISODE_SOURCE_TYPE = 2
 
 
 @dataclass(frozen=True)
@@ -83,6 +91,10 @@ class PlexAPIError(RuntimeError):
         self.request_url = request_url
         self.method = method.upper()
         self.params = dict(params or {})
+
+
+class PlexFilterTooBroadError(RuntimeError):
+    """Plex file 필터가 너무 넓어 결과를 안전하게 확정할 수 없을 때 발생한다."""
 
 
 def _as_list(value: Any) -> list[dict[str, Any]]:
@@ -234,6 +246,50 @@ def find_library_section(
     return matches[0][1]
 
 
+def _normalize_tv_path_component(value: str, module: Any) -> str:
+    """Plex TV 경로의 제목 앞뒤에만 붙는 짝이 맞는 인용부호를 정규화한다."""
+    normalized = unicodedata.normalize('NFC', str(value or ''))
+    normalized = re.sub(
+        r'''^(['"])([^'"]+)\1(?=\s+-\s+)''',
+        r'\2',
+        normalized,
+    )
+    return module.normcase(normalized)
+
+
+def _tv_path_components(path: str, module: Any) -> tuple[str, list[str]]:
+    """TV 경로를 드라이브와 비교용 폴더 구성 요소로 분리한다."""
+    drive, tail = module.splitdrive(_normalize_path(path, module))
+    components = [
+        _normalize_tv_path_component(part, module)
+        for part in re.split(r'[\\/]', tail)
+        if part
+    ]
+    return module.normcase(drive), components
+
+
+def _tv_path_is_under(file_path: str, directory: str, module: Any) -> bool:
+    """TV 경로의 폴더 경계를 비교하면서 Plex 제목 인용부호 차이를 허용한다."""
+    if _get_path_module(file_path) is not module:
+        return False
+    file_drive, file_parts = _tv_path_components(file_path, module)
+    root_drive, root_parts = _tv_path_components(directory, module)
+    return (
+        file_drive == root_drive
+        and len(file_parts) > len(root_parts)
+        and file_parts[:len(root_parts)] == root_parts
+    )
+
+
+def _tv_path_is_same(left_path: str, right_path: str, module: Any) -> bool:
+    """TV 경로 구성 요소가 Plex의 제목 인용부호 차이를 제외하고 같은지 확인한다."""
+    if _get_path_module(left_path) is not module:
+        return False
+    left_drive, left_parts = _tv_path_components(left_path, module)
+    right_drive, right_parts = _tv_path_components(right_path, module)
+    return left_drive == right_drive and left_parts == right_parts
+
+
 def _path_matches(
     file_path: str,
     target_path: str,
@@ -248,13 +304,22 @@ def _path_matches(
     target_stem = module.splitext(target_name)[0]
 
     if target_name in SCOPE_METADATA_FILES.get(target_type, frozenset()):
+        if target_type in {'show', 'season'}:
+            return _tv_path_is_under(candidate, module.dirname(target), module)
         return _path_is_under(candidate, module.dirname(target), module)
 
     if target_extension in METADATA_EXTENSIONS:
         candidate_stem = module.splitext(module.basename(candidate))[0]
+        candidate_directory = module.dirname(candidate)
+        target_directory = module.dirname(target)
+        directories_match = (
+            _tv_path_is_same(candidate_directory, target_directory, module)
+            if target_type == 'episode'
+            else _normalize_path(candidate_directory, module)
+            == _normalize_path(target_directory, module)
+        )
         return (
-            _normalize_path(module.dirname(candidate), module)
-            == _normalize_path(module.dirname(target), module)
+            directories_match
             and candidate_stem.casefold() == target_stem.casefold()
         )
     return candidate == target
@@ -412,23 +477,102 @@ def _is_season_folder(value: str) -> bool:
     return _get_season_index(value) is not None
 
 
+def _get_tv_show_directory(
+    target_path: str, target_type: str, module: Any,
+) -> str:
+    """대상 유형과 시즌 폴더 계층으로 Show 폴더의 실제 경로를 찾는다."""
+    target_directory = module.dirname(_normalize_path(target_path, module))
+    if target_type == 'show':
+        return target_directory
+    if target_type == 'season':
+        return (
+            module.dirname(target_directory)
+            if _is_season_folder(module.basename(target_directory))
+            else target_directory
+        )
+
+    current_directory = target_directory
+    while current_directory:
+        if _is_season_folder(module.basename(current_directory)):
+            return module.dirname(current_directory)
+        parent_directory = module.dirname(current_directory)
+        if parent_directory == current_directory:
+            break
+        current_directory = parent_directory
+    return target_directory
+
+
 def _get_tv_show_folder(
     target_path: str,
     module: Any,
+    target_type: str | None = None,
 ) -> tuple[str, str]:
     """Show·Season·Episode 메타데이터 경로에서 실제 Show 폴더를 찾는다."""
     target_directory = module.dirname(_normalize_path(target_path, module))
-    parent_name = module.basename(target_directory)
-    show_directory = (
-        module.dirname(target_directory)
-        if _is_season_folder(parent_name)
-        else target_directory
-    )
+    if target_type is None:
+        parent_name = module.basename(target_directory)
+        show_directory = (
+            module.dirname(target_directory)
+            if _is_season_folder(parent_name)
+            else target_directory
+        )
+    else:
+        show_directory = _get_tv_show_directory(
+            target_path, target_type, module,
+        )
     show_folder = module.basename(show_directory)
     show_title = _clean_folder_title(show_folder)
     if not show_title:
         raise RuntimeError('TV 경로에서 Show 폴더를 확인할 수 없습니다.')
     return show_title, show_folder
+
+
+def _get_tv_file_filter_hints(
+    target_path: str, target_type: str, module: Any,
+) -> list[str]:
+    """Show 별칭과 하위 경로를 결합해 Plex file 필터 후보를 만든다."""
+    normalized_path = _normalize_path(target_path, module)
+    target_directory = module.dirname(normalized_path)
+    show_directory = _get_tv_show_directory(
+        normalized_path, target_type, module,
+    )
+    show_folder = module.basename(show_directory)
+    alias_name = (
+        show_folder.rsplit(' - ', 1)[1].strip()
+        if ' - ' in show_folder else ''
+    )
+    try:
+        relative_directory = module.relpath(target_directory, show_directory)
+    except (ValueError, OSError):
+        relative_directory = ''
+
+    hints = []
+    if alias_name:
+        hints.append(
+            module.join(alias_name, relative_directory)
+            if relative_directory not in {'', '.'}
+            else alias_name
+        )
+    hints.extend((target_directory, module.basename(target_directory)))
+
+    unique_hints = []
+    seen = set()
+    for hint in hints:
+        hint = str(hint or '').strip()
+        if len(hint) >= 4 and hint not in seen:
+            seen.add(hint)
+            unique_hints.append(hint)
+    return unique_hints
+
+
+def _build_file_filter_value(value: str) -> str:
+    """Plex file 필터의 쉼표 OR 구문을 피하도록 가장 긴 문자열 조각을 사용한다."""
+    fragments = [fragment.strip() for fragment in str(value or '').split(',')]
+    return max(
+        (fragment for fragment in fragments if fragment),
+        key=len,
+        default=str(value or ''),
+    )
 
 
 def _get_movie_title(target_path: str, module: Any) -> str:
@@ -450,7 +594,9 @@ def _get_target_scope(
         )
         return first_name, second_name, ''
     if target_type in {'show', 'season', 'episode'}:
-        show_title, show_folder = _get_tv_show_folder(target_path, module)
+        show_title, show_folder = _get_tv_show_folder(
+            target_path, module, target_type,
+        )
         return show_title, '', show_folder
     if target_type == 'movie':
         return _get_movie_title(target_path, module), '', ''
@@ -530,7 +676,10 @@ class PlexMetadataResolver:
         return selected, section_id
 
     def _get_paginated_entries(
-        self, path: str, description: str,
+        self,
+        path: str,
+        description: str,
+        params: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Plex 메타데이터 목록을 공통 안전 한도와 페이지 정책으로 조회한다."""
         results = []
@@ -540,7 +689,7 @@ class PlexMetadataResolver:
                 'X-Plex-Container-Start': str(start),
                 'X-Plex-Container-Size': str(SEARCH_PAGE_SIZE),
             }
-            payload = self._request(path, headers=headers)
+            payload = self._request(path, params=params, headers=headers)
             page_items = _get_entries(payload)
             if not page_items:
                 break
@@ -551,7 +700,11 @@ class PlexMetadataResolver:
             except (TypeError, ValueError, OverflowError):
                 total_size = None
             if total_size is not None and total_size > MAX_SEARCH_RESULTS:
-                raise RuntimeError(
+                error_type = (
+                    PlexFilterTooBroadError
+                    if params else RuntimeError
+                )
+                raise error_type(
                     f'{description}가 {MAX_SEARCH_RESULTS}개를 초과해 '
                     '대상을 안전하게 확정할 수 없습니다.'
                 )
@@ -560,12 +713,163 @@ class PlexMetadataResolver:
             if len(page_items) < SEARCH_PAGE_SIZE:
                 break
             if len(results) >= MAX_SEARCH_RESULTS:
-                raise RuntimeError(
+                error_type = (
+                    PlexFilterTooBroadError
+                    if params else RuntimeError
+                )
+                raise error_type(
                     f'{description}가 {MAX_SEARCH_RESULTS}개에 도달해 '
                     '대상을 안전하게 확정할 수 없습니다.'
                 )
             start += len(page_items)
         return _deduplicate_items(results)
+
+    def _get_tv_file_filter_candidates(
+        self, section_id: str, file_filter: str,
+    ) -> list[dict[str, Any]]:
+        """라이브러리 내 Episode를 Plex file 경로 필터로 좁혀 조회한다."""
+        path = f'/library/sections/{quote(str(section_id), safe="")}/all'
+        return self._get_paginated_entries(
+            path,
+            'TV 파일 경로 필터 결과',
+            params={
+                'type': TYPE_CODES['episode'],
+                'sourceType': TV_EPISODE_SOURCE_TYPE,
+                'file': _build_file_filter_value(file_filter),
+            },
+        )
+
+    def _load_tv_target(
+        self,
+        rating_key: str,
+        target_type: str,
+        section_id: str,
+        expected_show_key: str = '',
+    ) -> dict[str, Any]:
+        """상위 Episode에서 찾은 ID의 유형·라이브러리·부모 Show를 검증한다."""
+        item = self._load_item(rating_key)
+        actual_type = str(item.get('type') or '').casefold()
+        if actual_type != target_type:
+            raise RuntimeError(
+                f'Plex TV 대상 유형이 일치하지 않습니다: '
+                f'요청={target_type}, 실제={actual_type or "(없음)"}'
+            )
+        actual_section = str(item.get('librarySectionID') or section_id)
+        if actual_section != str(section_id):
+            raise RuntimeError(
+                '검색한 Plex TV 대상이 요청한 라이브러리에 속하지 않습니다.'
+            )
+        if (
+            target_type == 'season'
+            and expected_show_key
+            and str(item.get('parentRatingKey') or '') != expected_show_key
+        ):
+            raise RuntimeError('검색한 Season이 경로의 Show에 속하지 않습니다.')
+        return item
+
+    def _find_tv_file_filter_episodes(
+        self,
+        section_id: str,
+        target_type: str,
+        target_path: str,
+        module: Any,
+    ) -> list[dict[str, Any]]:
+        """여러 경로 힌트를 검색하고 실제 Part.file이 일치하는 Episode만 반환한다."""
+        for hint in _get_tv_file_filter_hints(
+            target_path, target_type, module,
+        ):
+            try:
+                candidates = self._get_tv_file_filter_candidates(
+                    section_id, hint,
+                )
+            except PlexAPIError as exc:
+                if exc.status_code in {400, 422}:
+                    continue
+                raise
+            except PlexFilterTooBroadError:
+                continue
+
+            candidates = [
+                item for item in candidates
+                if str(item.get('type') or 'episode').casefold() == 'episode'
+                and str(item.get('librarySectionID') or section_id)
+                == str(section_id)
+            ]
+            matches = _filter_by_media_path(
+                candidates, target_path, target_type, module,
+            )
+            if matches:
+                return matches
+        return []
+
+    def _get_tv_target_keys(
+        self,
+        episodes: list[dict[str, Any]],
+        target_type: str,
+    ) -> tuple[str, str]:
+        """일치 Episode에서 대상 ratingKey와 검증할 상위 Show 키를 추출한다."""
+        target_field = TV_TARGET_KEY_FIELDS[target_type]
+        target_keys = {
+            _get_rating_key(item) if target_type == 'episode'
+            else str(item.get(target_field) or '')
+            for item in episodes
+        }
+        target_keys.discard('')
+        if not target_keys:
+            return '', ''
+
+        label = {
+            'show': 'Show',
+            'season': 'Season',
+            'episode': 'Episode',
+        }[target_type]
+        target = _select_unique(
+            [
+                {'ratingKey': key, 'title': key}
+                for key in sorted(target_keys)
+            ],
+            f'{label} 경로 필터',
+        )
+        expected_show_key = ''
+        if target_type == 'season':
+            show_keys = {
+                str(item.get('grandparentRatingKey') or '')
+                for item in episodes
+            }
+            show_keys.discard('')
+            if show_keys:
+                show = _select_unique(
+                    [
+                        {'ratingKey': key, 'title': key}
+                        for key in sorted(show_keys)
+                    ],
+                    'Season 상위 Show 경로',
+                )
+                expected_show_key = _get_rating_key(show)
+        return _get_rating_key(target), expected_show_key
+
+    def _resolve_tv_file_filter(
+        self,
+        section_id: str,
+        target_type: str,
+        target_path: str,
+        module: Any,
+    ) -> dict[str, Any] | None:
+        """경로 필터 Episode의 상위 ratingKey로 TV 대상을 빠르게 확정한다."""
+        episodes = self._find_tv_file_filter_episodes(
+            section_id, target_type, target_path, module,
+        )
+        rating_key, expected_show_key = self._get_tv_target_keys(
+            episodes, target_type,
+        )
+        if not rating_key:
+            return None
+        return self._load_tv_target(
+            rating_key,
+            target_type,
+            section_id,
+            expected_show_key=expected_show_key,
+        )
 
     def _search_autocomplete_items(
         self, section_id: str, title: str, target_type: str,
@@ -828,7 +1132,12 @@ class PlexMetadataResolver:
         target_path: str,
         module: Any,
     ) -> dict[str, Any]:
-        """Show 하위에서 경로와 부모 ratingKey로 Season 또는 Episode를 찾는다."""
+        """경로 필터를 우선 사용하고 실패하면 Show의 하위 메타데이터로 찾는다."""
+        filtered_target = self._resolve_tv_file_filter(
+            section_id, target_type, target_path, module,
+        )
+        if filtered_target is not None:
+            return filtered_target
         show = self._resolve_show(section_id, show_title, show_folder)
         episodes = self._get_show_episodes(show)
         if target_type == 'season':
@@ -897,6 +1206,11 @@ class PlexMetadataResolver:
     ) -> dict[str, Any]:
         """유형별 검색 전략으로 메타데이터 아이템 하나를 찾는다."""
         if target_type == 'show':
+            filtered_target = self._resolve_tv_file_filter(
+                section_id, target_type, target_path, module,
+            )
+            if filtered_target is not None:
+                return filtered_target
             return self._resolve_show(section_id, first_name, show_folder)
         if target_type == 'movie':
             return self._resolve_movie(
