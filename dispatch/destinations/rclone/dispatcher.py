@@ -14,6 +14,7 @@ from ..base import BaseDispatcher
 from ...transport.http import (
     join_url,
     mask_sensitive_headers,
+    mask_sensitive_template,
     mask_sensitive_text,
     mask_sensitive_url,
     send_http_request,
@@ -679,7 +680,9 @@ def execute_rclone_destination(
             'status': 'SUCCESS',
             'status_code': result.get('status_code'),
             'request_url': mask_sensitive_url(result.get('request_url') or ''),
-            'request_body': json.dumps(result.get('request_body') or {}, ensure_ascii=False),
+            'request_body': truncate_text(mask_sensitive_text(
+                json.dumps(result.get('request_body') or {}, ensure_ascii=False)
+            )),
         })
     except Exception as exc:
         log_data.update({
@@ -781,7 +784,9 @@ def execute_rclone_batch_destination(
             'status': 'SUCCESS',
             'status_code': final_result.get('status_code'),
             'request_url': mask_sensitive_url(final_result.get('request_url') or ''),
-            'request_body': truncate_text(json.dumps(operations, ensure_ascii=False)),
+            'request_body': truncate_text(mask_sensitive_text(
+                json.dumps(operations, ensure_ascii=False)
+            )),
         })
         P.logger.info(
             'Rclone VFS job completed: path="%s" events=%s',
@@ -837,7 +842,7 @@ def preview_rclone_destination(
                 'url': mask_sensitive_url(connection.get('url') or ''),
             },
             'request_settings': {
-                'body_template': (
+                'body_template': mask_sensitive_template(
                     (server_config.get('request_settings') or {}).get('body_template') or ''
                 ),
             },

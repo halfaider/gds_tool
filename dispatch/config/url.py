@@ -4,22 +4,14 @@ import ipaddress
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-
-_METADATA_NETWORKS = (
-    ipaddress.ip_network('169.254.0.0/16'),
-    ipaddress.ip_network('100.100.100.200/32'),
-    ipaddress.ip_network('fe80::/10'),
+from ..domain.hosts import (
+    METADATA_HOSTS,
+    check_address_allowed,
+    ensure_destination_host_allowed,
+    is_noncanonical_numeric_host,
 )
 
-_METADATA_HOSTS = {
-    'metadata',
-    'metadata.google.internal',
-    'metadata.google',
-    'instance-data.ec2.internal',
-    'metadata.azure.internal',
-    'metadata.azure.com',
-    'metadata.oraclecloud.com',
-}
+__all__ = ['ensure_destination_host_allowed', 'validate_destination_url']
 
 
 def validate_destination_url(value: Any) -> str:
@@ -64,7 +56,7 @@ def validate_destination_url(value: Any) -> str:
     host = hostname.rstrip('.').lower()
     if not host:
         raise ValueError('Destination URL의 호스트 형식이 올바르지 않습니다.')
-    if host in _METADATA_HOSTS:
+    if host in METADATA_HOSTS:
         raise ValueError('클라우드 메타데이터 주소는 Destination 대상으로 사용할 수 없습니다.')
 
     try:
@@ -73,26 +65,11 @@ def validate_destination_url(value: Any) -> str:
         address = None
 
     if address is not None:
-        if address.is_unspecified or address.is_multicast:
-            raise ValueError(
-                'Destination URL에 지정되지 않은 IP 또는 멀티캐스트 IP를 사용할 수 없습니다.'
-            )
-        if any(address in network for network in _METADATA_NETWORKS):
-            raise ValueError(
-                '링크 로컬 또는 클라우드 메타데이터 IP는 Destination 대상으로 사용할 수 없습니다.'
-            )
-        mapped_ipv4 = (
-            address.ipv4_mapped
-            if address.version == 6 else None
+        check_address_allowed(address)
+    elif is_noncanonical_numeric_host(host):
+        raise ValueError(
+            'Destination URL의 IP는 표준 점 표기 IPv4 또는 IPv6 형식이어야 합니다.'
         )
-        if mapped_ipv4 is not None and any(
-            mapped_ipv4 in network
-            for network in _METADATA_NETWORKS
-            if network.version == 4
-        ):
-            raise ValueError('클라우드 메타데이터 주소는 Destination 대상으로 사용할 수 없습니다.')
-        if str(address) == 'fd00:ec2::254':
-            raise ValueError('클라우드 메타데이터 주소는 Destination 대상으로 사용할 수 없습니다.')
 
     # 이중 인코딩된 경로 우회와 역슬래시도 차단하도록 반복해서 디코딩한다.
     decoded_path = parts.path or ''

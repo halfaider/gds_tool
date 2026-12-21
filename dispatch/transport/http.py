@@ -9,7 +9,13 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
+from ..domain.hosts import (
+    DestinationHostResolutionError,
+    ResolvedDestinationHost,
+    resolve_destination_host,
+)
 from ..utils import MAX_LOG_TEXT_BYTES, truncate_text
 
 
@@ -650,6 +656,120 @@ def extract_remaining_reset_after(
     return 0.0
 
 
+class _PinnedHostAdapter(requests.adapters.HTTPAdapter):
+    """검증된 IP로만 연결하고 Host·TLS SNI는 원래 hostname으로 유지한다.
+
+    URL 자체는 바꾸지 않으므로 requests가 만드는 Host 헤더는 원래
+    hostname을 유지하고, HTTPS에서는 server_hostname과 assert_hostname을
+    원래 hostname으로 지정해 SNI와 인증서 검증을 그대로 수행한다.
+    """
+
+    def __init__(self, resolved: ResolvedDestinationHost) -> None:
+        super().__init__()
+        self._resolved = resolved
+        self._pinned_address = resolved.addresses[0]
+
+    def _validate_request_target(self, request: Any) -> None:
+        parts = urlsplit(request.url or '')
+        host = (parts.hostname or '').rstrip('.').lower()
+        port = parts.port or (443 if parts.scheme.lower() == 'https' else 80)
+        if (
+            parts.scheme.lower() != self._resolved.scheme
+            or host != self._resolved.hostname
+            or port != self._resolved.port
+        ):
+            raise ValueError(
+                'Destination 요청 대상이 검증된 호스트와 일치하지 않습니다.'
+            )
+
+    def get_connection_with_tls_context(
+        self, request: Any, verify: Any,
+        proxies: dict[str, str] | None = None, cert: Any = None,
+    ) -> Any:
+        if proxies:
+            raise ValueError(
+                'Destination 요청에는 프록시를 사용할 수 없습니다.'
+            )
+        self._validate_request_target(request)
+        host_params, pool_kwargs = self.build_connection_pool_key_attributes(
+            request, verify, cert,
+        )
+        host_params['host'] = self._pinned_address
+        if self._resolved.scheme == 'https':
+            pool_kwargs['assert_hostname'] = self._resolved.hostname
+            pool_kwargs['server_hostname'] = self._resolved.hostname
+        return self.poolmanager.connection_from_host(
+            **host_params, pool_kwargs=pool_kwargs,
+        )
+
+    def send(self, request: Any, **kwargs: Any) -> requests.Response:
+        self._validate_request_target(request)
+        if 'host' not in request.headers:
+            default_port = 443 if self._resolved.scheme == 'https' else 80
+            host_header = self._resolved.hostname
+            if ':' in host_header and not host_header.startswith('['):
+                host_header = f'[{host_header}]'
+            if self._resolved.port != default_port:
+                host_header = f'{host_header}:{self._resolved.port}'
+            request.headers['Host'] = host_header
+        last_error: Exception | None = None
+        for address in self._resolved.addresses:
+            self._pinned_address = address
+            try:
+                return super().send(request, **kwargs)
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                if not _is_connect_failure(exc):
+                    raise
+                last_error = exc
+        assert last_error is not None
+        raise last_error
+
+
+def _is_connect_failure(exc: BaseException) -> bool:
+    """요청 전송 전에 연결 단계에서 실패했는지 판별한다."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (NewConnectionError, ConnectTimeoutError)):
+            return True
+        reason = getattr(current, 'reason', None)
+        if isinstance(reason, BaseException) and _is_connect_failure(reason):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _send_pinned_request(
+    method: str, url: str,
+    session: requests.Session | None = None, **kwargs: Any,
+) -> requests.Response:
+    """호스트를 한 번 해석·검증하고 그 IP로 고정해 요청을 보낸다.
+
+    프록시를 거치면 프록시가 DNS를 다시 해석하므로 환경 프록시를 사용하지
+    않는다. 전달된 Session의 헤더·쿠키·인증 정보는 복사해 사용하고,
+    응답 쿠키는 원래 Session으로 되돌린다.
+    """
+    try:
+        resolved = resolve_destination_host(url)
+    except DestinationHostResolutionError as exc:
+        raise requests.ConnectionError(str(exc)) from exc
+    adapter = _PinnedHostAdapter(resolved)
+    pinned_session = requests.Session()
+    pinned_session.trust_env = False
+    if session is not None:
+        pinned_session.headers.update(session.headers)
+        pinned_session.cookies.update(session.cookies)
+        pinned_session.auth = session.auth
+        pinned_session.params = dict(session.params or {})
+    pinned_session.mount('http://', adapter)
+    pinned_session.mount('https://', adapter)
+    response = pinned_session.request(method, url, **kwargs)
+    if session is not None:
+        session.cookies.update(response.cookies)
+    return response
+
+
 def send_http_request(
     method: str, url: str, *, headers: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None, body_type: str = 'none',
@@ -659,8 +779,6 @@ def send_http_request(
 ) -> requests.Response:
     """HTTP Destination과 Rclone이 공통으로 사용하는 요청 전송 함수."""
     request_kwargs: dict[str, Any] = {
-        'method': method,
-        'url': url,
         'headers': headers or None,
         'params': params or None,
         'timeout': timeout,
@@ -674,7 +792,7 @@ def send_http_request(
         request_kwargs['data'] = body
     elif body_type != 'none':
         raise ValueError(f'지원하지 않는 Body 형식입니다: {body_type}')
-    return requests.request(**request_kwargs)
+    return _send_pinned_request(method, url, **request_kwargs)
 
 
 def request_json(
@@ -688,7 +806,6 @@ def request_json(
     전달된 Session을 재사용하며, 응답만 여기서 닫는다. Session의 생명주기는
     호출자가 관리한다.
     """
-    requester = session.request if session is not None else requests.request
     kwargs: dict[str, Any] = {
         'headers': headers or None,
         'params': params or None,
@@ -700,7 +817,7 @@ def request_json(
     if body is not None:
         kwargs['json'] = body
 
-    response = requester(method, url, **kwargs)
+    response = _send_pinned_request(method, url, session=session, **kwargs)
     try:
         status_code = int(response.status_code)
         response_body = read_response_limited(
