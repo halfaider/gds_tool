@@ -55,7 +55,7 @@ function render_server_profile_table() {
       html += '<td><strong>' + escapeHtml(profile.name) + '</strong>' +
         (profile.description ? '<div class="small text-muted">' + escapeHtml(profile.description) + '</div>' : '') +
         '</td>';
-      html += '<td>' + usageCount + '개 동작</td>';
+      html += '<td class="dispatch-col-usage">' + usageCount + '개 동작</td>';
       html += '<td class="text-right text-nowrap">';
       html += '<button class="btn btn-xs btn-outline-info mr-1 profile-edit-btn" data-id="' + profile.id + '">수정</button>';
       html += '<button class="btn btn-xs btn-outline-danger profile-del-btn" data-id="' + profile.id + '" ' +
@@ -217,7 +217,7 @@ function render_execution_plan(groupItem) {
   if (!destinations.length) {
     html = '<div class="text-muted small py-3">등록된 실행 동작이 없습니다.</div>';
   } else {
-    html = '<div class="table-responsive"><table class="table table-sm mb-0"><thead><tr>' +
+    html = '<div class="table-responsive"><table class="table table-sm mb-0 dispatch-plan-table"><thead><tr>' +
       '<th class="dispatch-plan-order">순서</th><th class="dispatch-plan-type">유형</th>' +
       '<th class="dispatch-plan-operation">동작</th><th>이름</th>' +
       '<th class="text-right dispatch-plan-actions">작업</th></tr></thead><tbody>';

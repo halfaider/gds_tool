@@ -140,7 +140,7 @@
   }
 
   function renderActionDetail(detail) {
-    var html = '<tr class="event-detail-extra-row"><td colspan="4">';
+    var html = '<tr class="event-detail-extra-row"><td colspan="4" class="pl-3">';
     html += '<div class="d-flex flex-wrap small text-muted mb-1">';
     html += '<span class="mr-3">시각: ' + escapeHtml(detail.created_time || '-') + '</span>';
     html += '<span class="mr-3">결과: ' + escapeHtml(detail.status || '-') + '</span>';
@@ -198,9 +198,9 @@
     html += '<span class="event-detail-group-status">' +
       history.view.statusBadge(groupItem.status || groupItem.job_status || 'NOT_RUN') +
       '</span>';
-    if (groupItem.job_id) html += '<span class="small text-muted ml-2">작업 #' + groupItem.job_id + '</span>';
+    if (groupItem.job_id) html += '<span class="ml-2 text-muted small">작업 #' + groupItem.job_id + '</span>';
     html += '</div></div><div class="card-body p-2">';
-    html += '<div class="small text-muted mb-2">';
+    html += '<div class="mb-2 text-muted">';
     if (groupItem.created_time) html += '접수: ' + escapeHtml(groupItem.created_time) + ' ';
     if (groupItem.started_time) html += '· 시작: ' + escapeHtml(groupItem.started_time) + ' ';
     if (groupItem.completed_time) html += '· 완료: ' + escapeHtml(groupItem.completed_time);
@@ -464,7 +464,7 @@
 
     eventRow.after(
       '<tr class="event-detail-row" data-event-id="' + eventKey +
-      '"><td colspan="8" class="p-3"><div class="text-muted small">상세 내역을 불러오는 중...</div></td></tr>'
+      '"><td colspan="8" class="p-3"><div>상세 내역을 불러오는 중...</div></td></tr>'
     );
     eventRow.find('.event-detail-btn')
       .text('접기')

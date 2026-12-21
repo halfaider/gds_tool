@@ -160,7 +160,14 @@
 }
 .dispatch-log-table { width: 100%; table-layout: auto; }
 .dispatch-auto-width { width: auto; }
-.dispatch-order-input { width: 72px; display: inline-block; }
+.dispatch-order-input {
+  width: 64px;
+  min-width: 64px;
+  padding-left: 0.375rem;
+  padding-right: 0.25rem;
+  text-align: center;
+  display: inline-block;
+}
 .dispatch-log-path { min-width: 240px; }
 .dispatch-confirm-target { white-space: pre-wrap; }
 
@@ -168,10 +175,19 @@
 .dispatch-col-type,
 .dispatch-col-group { width: 180px; }
 .dispatch-col-actions { width: 180px; }
+.dispatch-col-usage { width: 90px; white-space: nowrap; }
+.dispatch-profile-table { width: max-content; min-width: 100%; }
+
+@media (max-width: 576px) {
+  .dispatch-col-id { width: 40px; }
+  .dispatch-col-type { width: 90px; }
+  .dispatch-col-actions { width: auto; }
+}
 .dispatch-col-enabled { width: 60px; }
 .dispatch-col-condition { width: 150px; }
 .dispatch-col-select { width: 36px; }
 
+.dispatch-plan-table { min-width: 620px; }
 .dispatch-plan-order { width: 90px; }
 .dispatch-plan-type { width: 130px; }
 .dispatch-detail-type,
