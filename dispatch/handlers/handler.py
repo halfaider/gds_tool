@@ -1,24 +1,24 @@
 """Dispatch 명령의 외부 진입점과 공용 응답 직렬화를 제공한다."""
 
-from typing import Any
+from typing import Any, ClassVar
 
 from ...setup import F
+from ..config.presets import get_destination_presets
+from ..destinations.config import get_destination_ui_options
 from ..persistence.models import (
     ModelFPDestination,
     ModelFPDispatchGroup,
     ModelFPServerProfile,
 )
-from .history import DispatchHistoryHandlerMixin
-from .retry import DispatchRetryHandlerMixin
-from .settings import DispatchSettingsHandlerMixin
-from .testing import DispatchTestingHandlerMixin
-from ..config.presets import get_destination_presets
-from ..destinations.config import get_destination_ui_options
 from ..transport.http import (
     is_sensitive_key,
     mask_sensitive_template,
     mask_sensitive_url,
 )
+from .history import DispatchHistoryHandlerMixin
+from .retry import DispatchRetryHandlerMixin
+from .settings import DispatchSettingsHandlerMixin
+from .testing import DispatchTestingHandlerMixin
 
 
 class FPDispatchHandler(
@@ -29,7 +29,7 @@ class FPDispatchHandler(
 ):
     """명령을 기능별 핸들러에 위임하는 공개 진입점."""
 
-    _COMMAND_HANDLERS: dict[str, str] = {
+    _COMMAND_HANDLERS: ClassVar[dict[str, str]] = {
         'dispatch_list': '_handle_dispatch_list',
         'profile_save': '_handle_profile_save',
         'profile_delete': '_handle_profile_delete',

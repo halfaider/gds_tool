@@ -6,6 +6,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ...model import ModelFPItem
+from ..domain.status import (
+    classify_event_status,
+    classify_group_status,
+    count_action_statuses,
+    is_failed_action_status,
+)
 from ..persistence.models import (
     ModelFPDestination,
     ModelFPDispatchGroup,
@@ -13,12 +19,7 @@ from ..persistence.models import (
     ModelFPDispatchLog,
 )
 from ..policies.rate_limit import is_retryable_response
-from ..domain.status import (
-    classify_event_status,
-    classify_group_status,
-    count_action_statuses,
-    is_failed_action_status,
-)
+from ..transport.http import mask_sensitive_text, mask_sensitive_url
 from .payload import parse_integer, parse_positive_integer_ids
 
 
@@ -30,6 +31,11 @@ def _serialize_dispatch_log(log_item: ModelFPDispatchLog) -> dict[str, Any]:
         data['local_path'] = context_data.get('local_path')
     data.pop('request_headers', None)
     data.pop('job_id', None)
+    # 이전 버전에서 평문으로 저장된 이력도 API 응답 직전에 다시 마스킹한다.
+    data['request_url'] = mask_sensitive_url(data.get('request_url'))
+    for field in ('request_body', 'response_data', 'error_message'):
+        if data.get(field) is not None:
+            data[field] = mask_sensitive_text(data[field])
     # 이전 버전에서 저장한 VFS 성공 응답은 이력 상세에서 제외하되,
     # 실패 응답은 다른 Destination과 동일하게 원인 분석에 사용할 수 있도록 표시한다.
     request_url = str(data.get('request_url') or '')

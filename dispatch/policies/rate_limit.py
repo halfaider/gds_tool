@@ -8,7 +8,6 @@ from typing import Any
 
 from ..cache import get_dispatch_cache
 
-
 MAX_RETRIES = 10
 DEFAULT_BACKOFF_SECONDS = 3.0
 MAX_BACKOFF_SECONDS = 3600.0
@@ -16,21 +15,21 @@ RETRYABLE_STATUS_CODES = (429, 503)
 RETRYABLE_STATUSES = ('TIMEOUT', 'NETWORK_ERROR')
 
 __all__ = [
-    'MAX_RETRIES',
     'DEFAULT_BACKOFF_SECONDS',
     'MAX_BACKOFF_SECONDS',
-    'RETRYABLE_STATUS_CODES',
+    'MAX_RETRIES',
     'RETRYABLE_STATUSES',
+    'RETRYABLE_STATUS_CODES',
     'RetryDecision',
-    'get_max_retries',
-    'is_retryable_response',
-    'calculate_exponential_backoff',
-    'get_retry_decision',
-    'get_cache_cooldown_remaining',
-    'set_cache_cooldown',
-    'get_destination_cooldown_remaining',
     'acquire_rate_limit_slot',
     'apply_destination_rate_limit',
+    'calculate_exponential_backoff',
+    'get_cache_cooldown_remaining',
+    'get_destination_cooldown_remaining',
+    'get_max_retries',
+    'get_retry_decision',
+    'is_retryable_response',
+    'set_cache_cooldown',
 ]
 
 

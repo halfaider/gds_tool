@@ -3,7 +3,6 @@
 from datetime import datetime, timedelta
 from typing import Any
 
-
 DEBOUNCE_MAX_WAIT_SECONDS = 3600
 
 

@@ -1,7 +1,51 @@
 """Dispatch 데이터베이스 트랜잭션 유틸리티."""
 
+import sqlite3
+from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any, Generator
+from typing import Any
+
+from sqlalchemy.exc import DBAPIError, TimeoutError
+
+
+def is_transient_database_error(error: BaseException) -> bool:
+    """일시적인 DB 연결·잠금·요청 시간 초과 오류인지 판별한다."""
+    current: BaseException | None = error
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if getattr(current, 'external_request_may_have_succeeded', False):
+            # DB 로그 저장 실패는 외부 요청 성공 뒤 발생할 수 있어
+            # 자동 재실행하면 동일 요청을 중복 발송할 위험이 있다.
+            return False
+        if isinstance(current, TimeoutError):
+            return True
+        if isinstance(current, DBAPIError):
+            if current.connection_invalidated:
+                return True
+            original = current.orig
+            message = str(original or current).casefold()
+            transient_markers = (
+                'database is locked', 'database is busy',
+                'database table is locked', 'deadlock detected',
+                'deadlock found', 'lock wait timeout',
+                'server has gone away', 'connection is closed',
+                'connection already closed', 'connection reset',
+                'connection refused', 'could not connect',
+                'cannot connect', "can't connect", 'connection timed out',
+                'timeout expired', 'too many connections',
+                'remaining connection slots are reserved',
+                'broken pipe', 'terminating connection due to',
+                'network is unreachable', 'temporary failure in name resolution',
+            )
+            if isinstance(original, (sqlite3.OperationalError, sqlite3.InterfaceError, OSError)) and any(
+                marker in message for marker in transient_markers
+            ):
+                return True
+            if any(marker in message for marker in transient_markers):
+                return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def begin_write_transaction(session: Any, model: Any) -> Any:

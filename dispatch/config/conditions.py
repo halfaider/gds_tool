@@ -4,6 +4,79 @@ import re
 from typing import Any
 
 
+def is_safe_regex_pattern(pattern: str) -> bool:
+    """표준 re 엔진에서 과도한 백트래킹을 유발할 수 있는 패턴을 보수적으로 거부한다."""
+    if len(pattern) > 256 or re.search(r'\\[1-9]|\\k[<{]|\(\?', pattern):
+        return False
+
+    groups: list[dict[str, bool]] = []
+    in_character_class = False
+    escaped = False
+    quantifier_count = 0
+    index = 0
+    while index < len(pattern):
+        character = pattern[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if character == '\\':
+            escaped = True
+            index += 1
+            continue
+        if character == '[':
+            in_character_class = True
+            index += 1
+            continue
+        if character == ']' and in_character_class:
+            in_character_class = False
+            index += 1
+            continue
+        if in_character_class:
+            index += 1
+            continue
+        if character == '(':
+            groups.append({'quantifier': False, 'alternation': False})
+        elif character == '|':
+            if groups:
+                groups[-1]['alternation'] = True
+        elif character in '*+?':
+            # lazy 수식자 '?'는 앞선 반복 연산자의 일부로 취급한다.
+            if character == '?' and index > 0 and pattern[index - 1] in '*+?}':
+                index += 1
+                continue
+            quantifier_count += 1
+            if groups:
+                groups[-1]['quantifier'] = True
+        elif character == '{':
+            close_index = pattern.find('}', index + 1)
+            if close_index != -1 and pattern[index + 1:close_index].strip():
+                quantifier_count += 1
+                if groups:
+                    groups[-1]['quantifier'] = True
+                index = close_index
+        elif character == ')':
+            if not groups:
+                return False
+            group_state = groups.pop()
+            next_character = pattern[index + 1:index + 2]
+            group_is_repeated = next_character in ('*', '+', '?', '{')
+            if group_is_repeated and (
+                group_state['quantifier'] or group_state['alternation']
+            ):
+                return False
+            if groups:
+                groups[-1]['quantifier'] |= group_state['quantifier']
+                groups[-1]['alternation'] |= group_state['alternation']
+        if quantifier_count > 1:
+            return False
+        index += 1
+
+    if groups or in_character_class or escaped:
+        return False
+    return not re.search(r'(?:\.\*|\.\+){2,}', pattern)
+
+
 class ConditionEvaluator:
     """GDS 변경사항의 모드/경로/유저/채널 조건 및 AND/OR 조합 평가기."""
 
@@ -70,14 +143,16 @@ class ConditionEvaluator:
         if operator == 'endswith':
             return actual.endswith(expected)
         if operator == 'contains':
-            return expected in actual
+            return bool(expected) and expected in actual
         if operator == 'not_contains':
-            return expected not in actual
+            return bool(expected) and expected not in actual
         if operator == 'regex':
-            # 정규식 길이를 제한하고 일반적인 중첩 반복 패턴을 거부한다.
-            if len(expected) > 256 or re.search(r'\([^)]*[+*{][^)]*\)[+*{]', expected):
-                return False
-            if re.search(r'(?:\.\*|\.\+){2,}', expected):
+            # 검색 대상 길이와 패턴 복잡도를 제한해 백트래킹 비용을 제한한다.
+            if (
+                not expected
+                or len(actual) > 2048
+                or not is_safe_regex_pattern(expected)
+            ):
                 return False
             try:
                 return re.search(expected, actual) is not None

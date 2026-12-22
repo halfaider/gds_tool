@@ -15,6 +15,9 @@ METADATA_NETWORKS = (
     ipaddress.ip_network('100.100.100.200/32'),
     ipaddress.ip_network('fe80::/10'),
 )
+NAT64_EMBEDDING_NETWORKS = (
+    ipaddress.ip_network('64:ff9b::/96'),
+)
 
 METADATA_HOSTS = {
     'metadata',
@@ -54,11 +57,53 @@ def check_address_allowed(
         raise ValueError(
             '링크 로컬 또는 클라우드 메타데이터 IP는 Destination 대상으로 사용할 수 없습니다.'
         )
-    embedded_ipv4 = None
+    embedded_ipv4_addresses: list[ipaddress.IPv4Address] = []
     if address.version == 6:
-        embedded_ipv4 = address.ipv4_mapped or address.sixtofour
-    if embedded_ipv4 is not None and any(
-        embedded_ipv4 in network
+        if address.ipv4_mapped is not None:
+            embedded_ipv4_addresses.append(address.ipv4_mapped)
+        if address.sixtofour is not None:
+            embedded_ipv4_addresses.append(address.sixtofour)
+        teredo = address.teredo
+        if teredo is not None:
+            embedded_ipv4_addresses.extend(teredo)
+        address_value = int(address)
+        for network in NAT64_EMBEDDING_NETWORKS:
+            if address not in network:
+                continue
+            embedded_ipv4_addresses.append(
+                ipaddress.IPv4Address(address_value & 0xFFFFFFFF),
+            )
+        # RFC 6052의 /32, /40, /48, /56, /64 형식은 IPv4가 u-octet
+        # 앞뒤로 나뉜다. 커스텀 Pref64도 알려지지 않은 prefix를 통과하지 않도록
+        # 예약된 u-octet과 suffix 구조가 일치하는 주소의 내장 IPv4를 검사한다.
+        u_octet = (address_value >> 56) & 0xFF
+        if u_octet == 0:
+            for prefix_length in (32, 40, 48, 56, 64):
+                bits_before_u = 64 - prefix_length
+                bits_after_u = 32 - bits_before_u
+                suffix_bits = 128 - (72 + bits_after_u)
+                suffix_mask = (1 << suffix_bits) - 1
+                if address_value & suffix_mask:
+                    continue
+                before_u = (
+                    (address_value >> 64) & ((1 << bits_before_u) - 1)
+                    if bits_before_u else 0
+                )
+                after_u = (
+                    (address_value >> suffix_bits) & ((1 << bits_after_u) - 1)
+                    if bits_after_u else 0
+                )
+                embedded_ipv4_addresses.append(ipaddress.IPv4Address(
+                    (before_u << bits_after_u) | after_u,
+                ))
+        # 폐기된 IPv4-compatible IPv6 형식도 호환 계층에서 해석될 수 있다.
+        if address_value >> 32 == 0 and address_value & 0xFFFFFFFF > 1:
+            embedded_ipv4_addresses.append(
+                ipaddress.IPv4Address(address_value & 0xFFFFFFFF),
+            )
+    if any(
+        embedded in network
+        for embedded in embedded_ipv4_addresses
         for network in METADATA_NETWORKS
         if network.version == 4
     ):
@@ -150,8 +195,3 @@ def resolve_destination_host(value: Any) -> ResolvedDestinationHost:
     return ResolvedDestinationHost(
         host, port, scheme, tuple(addresses), False,
     )
-
-
-def ensure_destination_host_allowed(value: Any) -> None:
-    """요청 직전 호스트가 메타데이터 주소로 해석되지 않는지 검사한다."""
-    resolve_destination_host(value)

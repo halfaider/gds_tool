@@ -2,6 +2,9 @@ import json
 import math
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from email.utils import parsedate_to_datetime
 from http import HTTPStatus
@@ -18,28 +21,30 @@ from ..domain.hosts import (
 )
 from ..utils import MAX_LOG_TEXT_BYTES, truncate_text
 
-
 MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
+_ACTIVE_DISPATCH_DEADLINE: ContextVar[float | None] = ContextVar(
+    'gds_dispatch_deadline', default=None,
+)
 
 __all__ = [
-    'mask_sensitive_headers',
-    'mask_sensitive_url',
-    'restore_sensitive_url',
-    'mask_sensitive_template',
-    'restore_sensitive_template',
-    'restore_sanitized_server_config',
-    'mask_sensitive_text',
-    'format_dispatch_error',
-    'read_response_limited',
-    'parse_float',
-    'extract_retry_after_details',
-    'extract_retry_after',
     'extract_remaining_reset_after',
-    'send_http_request',
-    'request_json',
-    'join_url',
+    'extract_retry_after',
+    'extract_retry_after_details',
+    'format_dispatch_error',
     'get_header_value',
     'is_sensitive_key',
+    'join_url',
+    'mask_sensitive_headers',
+    'mask_sensitive_template',
+    'mask_sensitive_text',
+    'mask_sensitive_url',
+    'parse_float',
+    'read_response_limited',
+    'request_json',
+    'restore_sanitized_server_config',
+    'restore_sensitive_template',
+    'restore_sensitive_url',
+    'send_http_request',
 ]
 SENSITIVE_HEADER_KEYS = {
     'authorization', 'proxy-authorization', 'www-authenticate',
@@ -70,6 +75,52 @@ def get_header_value(
         if normalized_value:
             return normalized_value
     return ''
+
+
+@contextmanager
+def dispatch_deadline(timeout_seconds: float) -> Iterator[float]:
+    """하나의 Destination 실행에서 공유하는 monotonic 마감 시각을 설정한다."""
+    timeout = max(0.001, float(timeout_seconds or 0.001))
+    now = time.monotonic()
+    candidate = now + timeout
+    current = _ACTIVE_DISPATCH_DEADLINE.get()
+    deadline = min(current, candidate) if current is not None else candidate
+    token = _ACTIVE_DISPATCH_DEADLINE.set(deadline)
+    try:
+        yield deadline
+    finally:
+        _ACTIVE_DISPATCH_DEADLINE.reset(token)
+
+
+def get_dispatch_deadline_remaining() -> float | None:
+    """현재 Destination 실행 deadline까지 남은 초를 반환한다."""
+    deadline = _ACTIVE_DISPATCH_DEADLINE.get()
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
+def _limit_timeout_to_deadline(timeout: Any) -> Any:
+    """현재 요청 timeout을 실행 전체의 남은 시간 이하로 제한한다."""
+    deadline = _ACTIVE_DISPATCH_DEADLINE.get()
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise requests.Timeout('Destination 전체 실행 제한 시간을 초과했습니다.')
+    if isinstance(timeout, tuple):
+        return tuple(min(float(value), remaining) for value in timeout)
+    try:
+        return min(float(timeout), remaining)
+    except (TypeError, ValueError, OverflowError):
+        return remaining
+
+
+def _raise_if_dispatch_deadline_expired() -> None:
+    """응답 스트림 처리 중 실행 전체 마감 시간을 넘겼는지 확인한다."""
+    deadline = _ACTIVE_DISPATCH_DEADLINE.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise requests.Timeout('Destination 전체 실행 제한 시간을 초과했습니다.')
 
 
 def join_url(base_url: str, path: str) -> str:
@@ -151,7 +202,7 @@ def _mask_unstructured_text(text: str) -> str:
         text,
     )
     text = re.sub(
-        r'(?i)(["\']?(?:authorization|auth|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|token|password|passwd|secret|client[-_]?secret|cookie|credential|signature|jwt|session(?:[-_]?id)?|api[-_]?key)["\']?\s*[:=]\s*)(Bearer\s+)?(["\']?)[^&;,\s"\'<>]+',
+        r'(?i)(["\']?(?:authorization|auth|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|token|password|passwd|secret|client[-_]?secret|cookie|credential|signature|jwt|session(?:[-_]?id)?|api[-_]?key)["\']?\s*[:=]\s*)((?:Bearer|Basic|Token)\s+)?(["\']?)[^&;,\s"\'<>]+={0,2}',
         lambda match: match.group(1) + (match.group(2) or '') + match.group(3) + '********',
         text,
     )
@@ -164,6 +215,11 @@ def _mask_unstructured_text(text: str) -> str:
     text = re.sub(
         r'(?i)Bearer\s+[A-Za-z0-9._~+/=-]+',
         'Bearer ********',
+        text,
+    )
+    text = re.sub(
+        r'(?i)\bBasic\s+[A-Za-z0-9+/]+={0,2}',
+        'Basic ********',
         text,
     )
     text = re.sub(
@@ -211,6 +267,19 @@ def mask_sensitive_url(url: str | None) -> str:
             (key, '********' if is_sensitive_key(key) else value)
             for key, value in parse_qsl(parts.query, keep_blank_values=True)
         ]
+        fragment_pairs = parse_qsl(parts.fragment, keep_blank_values=True)
+        if fragment_pairs:
+            fragment = urlencode([
+                (key, '********' if is_sensitive_key(key) else value)
+                for key, value in fragment_pairs
+            ], safe='*')
+        else:
+            fragment = re.sub(
+                r'(?i)(^|[&#;])((?:access[-_]?token|refresh[-_]?token|token|api[-_]?key|secret|password|auth(?:orization)?))='
+                r'([^&#;]*)',
+                r'\1\2=********',
+                parts.fragment,
+            )
         path = re.sub(
             r'(?i)(/api/webhooks/[^/]+/)[^/?#]+',
             lambda match: match.group(1) + '********',
@@ -225,7 +294,7 @@ def mask_sensitive_url(url: str | None) -> str:
         if '@' in netloc:
             host = netloc.rsplit('@', 1)[-1]
             netloc = '********@' + host
-        return urlunsplit((parts.scheme, netloc, path, urlencode(query, safe='*'), parts.fragment))
+        return urlunsplit((parts.scheme, netloc, path, urlencode(query, safe='*'), fragment))
     except Exception:
         return '[URL masked]'
 
@@ -476,7 +545,10 @@ def mask_sensitive_text(value: Any) -> str:
     text = str(value)
     try:
         parsed = json.loads(text)
-        return json.dumps(_mask_json_value(parsed), ensure_ascii=False)
+        masked = _mask_json_value(parsed)
+        if masked == parsed:
+            return text
+        return json.dumps(masked, ensure_ascii=False)
     except (ValueError, TypeError):
         return _mask_unstructured_text(text)
 
@@ -517,12 +589,14 @@ def read_response_limited(
     resp: requests.Response, max_bytes: int = MAX_LOG_TEXT_BYTES,
 ) -> str:
     """응답 스트림을 바이트 한도 내에서 읽고 초과 시 잘림 표시를 추가한다."""
+    _raise_if_dispatch_deadline_expired()
     chunks = []
     total = 0
     truncated = False
     suffix = '\n...[truncated]'
     content_limit = max(0, max_bytes - len(suffix.encode('utf-8')))
     for chunk in resp.iter_content(chunk_size=8192):
+        _raise_if_dispatch_deadline_expired()
         if not chunk:
             continue
         remaining = content_limit - total
@@ -536,6 +610,7 @@ def read_response_limited(
             break
         chunks.append(chunk)
         total += len(chunk)
+    _raise_if_dispatch_deadline_expired()
     raw = b''.join(chunks)
     encoding = getattr(resp, 'encoding', None) or 'utf-8'
     try:
@@ -575,11 +650,9 @@ def extract_retry_after_details(
         if sec is not None:
             parsed.append(('Retry-After', sec))
         else:
-            try:
+            with suppress(Exception):
                 dt = parsedate_to_datetime(retry_after_hdr.strip())
                 parsed.append(('Retry-After(date)', dt.timestamp() - time.time()))
-            except Exception:
-                pass
 
     for key in ('x-ratelimit-reset-after', 'ratelimit-reset'):
         raw_value = headers.get(key)
@@ -600,7 +673,7 @@ def extract_retry_after_details(
     ):
         parsed.append(('x-ratelimit-reset', reset_ts - time.time()))
 
-    try:
+    with suppress(Exception):
         body = json.loads(body_text) if body_text is not None else resp.json()
         if isinstance(body, dict):
             for key in ('retry_after', 'retryAfter'):
@@ -616,8 +689,6 @@ def extract_retry_after_details(
                 sec = parse_float(params.get('retry_after'))
                 if sec is not None:
                     parsed.append(('body.parameters.retry_after', sec))
-    except Exception:
-        pass
 
     if parsed:
         source, seconds = parsed[0]
@@ -716,7 +787,11 @@ class _PinnedHostAdapter(requests.adapters.HTTPAdapter):
         for address in self._resolved.addresses:
             self._pinned_address = address
             try:
-                return super().send(request, **kwargs)
+                attempt_kwargs = dict(kwargs)
+                attempt_kwargs['timeout'] = _limit_timeout_to_deadline(
+                    attempt_kwargs.get('timeout'),
+                )
+                return super().send(request, **attempt_kwargs)
             except (requests.ConnectionError, requests.Timeout) as exc:
                 if not _is_connect_failure(exc):
                     raise
@@ -754,6 +829,7 @@ def _send_pinned_request(
         resolved = resolve_destination_host(url)
     except DestinationHostResolutionError as exc:
         raise requests.ConnectionError(str(exc)) from exc
+    _raise_if_dispatch_deadline_expired()
     adapter = _PinnedHostAdapter(resolved)
     pinned_session = requests.Session()
     pinned_session.trust_env = False
@@ -786,6 +862,7 @@ def send_http_request(
         'stream': stream,
         'allow_redirects': allow_redirects,
     }
+    request_kwargs['timeout'] = _limit_timeout_to_deadline(timeout)
     if body_type == 'json':
         request_kwargs['json'] = body
     elif body_type in ('form', 'raw'):
@@ -814,6 +891,7 @@ def request_json(
         'allow_redirects': False,
         'stream': True,
     }
+    kwargs['timeout'] = _limit_timeout_to_deadline(kwargs['timeout'])
     if body is not None:
         kwargs['json'] = body
 

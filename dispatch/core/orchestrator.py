@@ -5,31 +5,32 @@ from datetime import datetime
 from threading import BoundedSemaphore
 from typing import Any
 
-from ..persistence.models import (
-    ModelFPDestination,
-    ModelFPDispatchGroup,
-    ModelFPDispatchLog,
-)
 from ...setup import F, P, db
-from .queue import (
-    DispatchDeferred,
-    prepare_dispatch_buffer_plan_order_state,
-    set_dispatch_job_progress,
-)
-from ..policies.rate_limit import is_retryable_response
-from .buffer import get_buffer_deadline, get_buffer_settings
+from ..config.presets import get_destination_presets
+from ..config.profile import resolve_destination_config
+from ..destinations.registry import get_dispatcher
 from ..domain.paths import get_folder_buffer_key
-from ..domain.status import RATE_LIMIT_EXECUTION_STAGE
 from ..domain.plan import (
     build_destination_plan,
     filter_plan_from_order,
     get_plan_start_order,
 )
-from ..config.presets import get_destination_presets
-from ..config.profile import resolve_destination_config
-from ..destinations.registry import get_dispatcher
+from ..domain.status import RATE_LIMIT_EXECUTION_STAGE
+from ..persistence.models import (
+    ModelFPDestination,
+    ModelFPDispatchGroup,
+    ModelFPDispatchLog,
+)
+from ..persistence.transaction import is_transient_database_error
+from ..policies.rate_limit import is_retryable_response
+from .buffer import get_buffer_deadline, get_buffer_settings
+from .queue_lifecycle import (
+    DispatchDeferred,
+    DispatchLeaseOwnershipError,
+    prepare_dispatch_buffer_plan_order_state,
+    set_dispatch_job_progress,
+)
 from .runner import run_buffered_dispatch_batch, run_single_dispatch
-
 
 _PARALLEL_DESTINATION_MAX_WORKERS = 4
 _PARALLEL_DESTINATION_SEMAPHORE = BoundedSemaphore(
@@ -193,6 +194,8 @@ def _run_parallel_destination_plan_group(
             except DispatchDeferred as exc:
                 deferred.append(exc)
             except Exception as exc:
+                if is_transient_database_error(exc):
+                    raise
                 errors.append((int(destination['id']), exc))
 
     if deferred:
@@ -200,6 +203,17 @@ def _run_parallel_destination_plan_group(
         # 재개 시 성공한 동작은 로그로 건너뛰고, 실패한 동작을 다시 확인한다.
         raise deferred[0]
     if errors:
+        ownership_error = next(
+            (
+                error for _destination_id, error in errors
+                if isinstance(error, DispatchLeaseOwnershipError)
+            ),
+            None,
+        )
+        if ownership_error is not None:
+            # Lease 예외를 일반 실행 오류로 감싸면 Worker가 소유권 상실을
+            # 구분하지 못해 이미 소유권을 잃은 Job을 실패 처리할 수 있다.
+            raise ownership_error
         destination_id, error = errors[0]
         raise RuntimeError(
             f'병렬 실행 동작 실패: destination_id={destination_id}: {error}'
@@ -225,6 +239,8 @@ def _run_batch_destination_action(
         with F.app.app_context():
             dispatcher = get_dispatcher(destination, get_destination_presets())
     except Exception as exc:
+        if is_transient_database_error(exc):
+            raise
         return results, deferred, [
             (int(job['id']), exc) for job in jobs
         ]
@@ -258,6 +274,8 @@ def _run_batch_destination_action(
         except DispatchDeferred as exc:
             deferred.append(exc)
         except Exception as exc:
+            if is_transient_database_error(exc):
+                raise
             errors.extend((int(job['id']), exc) for job in jobs)
         return results, deferred, errors
 
@@ -282,6 +300,8 @@ def _run_batch_destination_action(
         except DispatchDeferred as exc:
             deferred.append(exc)
         except Exception as exc:
+            if is_transient_database_error(exc):
+                raise
             errors.append((int(job['id']), exc))
 
     return results, deferred, errors
@@ -489,6 +509,8 @@ def run_dispatch_group_batch(
                     try:
                         results_by_job, step_deferred, step_errors = future.result()
                     except Exception as exc:
+                        if is_transient_database_error(exc):
+                            raise
                         for failed_job in spec['jobs']:
                             failed_job_id = int(failed_job['id'])
                             batch_errors[failed_job_id] = exc

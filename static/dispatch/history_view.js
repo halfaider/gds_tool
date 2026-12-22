@@ -6,15 +6,6 @@
 
   var view = {};
 
-  function focusWithoutScroll(element) {
-    if (!element) return;
-    try {
-      element.focus({preventScroll: true});
-    } catch (error) {
-      element.focus();
-    }
-  }
-
   function captureDetailFocus(detailRow) {
     var active = document.activeElement;
     if (!active || !$.contains(detailRow[0], active)) return null;
@@ -39,7 +30,7 @@
   }
 
   function restoreDetailToggleFocus(detailRow) {
-    focusWithoutScroll(detailRow.prev('.event-log-row').find('.event-detail-btn')[0]);
+    dispatch_focus_without_scroll(detailRow.prev('.event-log-row').find('.event-detail-btn')[0]);
   }
 
   function restoreDetailFocus(detailRow, focus) {
@@ -54,14 +45,14 @@
           String(item.data('destination-id')) === String(focus.destinationId);
       }).first();
       if (button.length && !button.prop('disabled')) {
-        focusWithoutScroll(button[0]);
+        dispatch_focus_without_scroll(button[0]);
       } else {
         restoreDetailToggleFocus(detailRow);
       }
     } else if (focus.type === 'summary') {
       var summary = detailRow.find('summary').eq(focus.index);
       if (summary.length) {
-        focusWithoutScroll(summary[0]);
+        dispatch_focus_without_scroll(summary[0]);
       } else {
         restoreDetailToggleFocus(detailRow);
       }
@@ -86,7 +77,7 @@
       retry: '.event-retry-btn',
       select: '.event-select-checkbox'
     }[type];
-    if (selector) focusWithoutScroll(row.find(selector)[0]);
+    if (selector) dispatch_focus_without_scroll(row.find(selector)[0]);
   }
 
   function renderSummary(item) {
@@ -182,6 +173,7 @@
       ' data-job-id="' + (groupItem.job_id || '') + '"' +
       ' data-group-id="' + (groupItem.group_id || '') + '"' +
       ' data-destination-id="' + (action.destination_id || '') + '"' +
+      ' data-group-running="' + (groupRunning ? '1' : '0') + '"' +
       (groupRunning ? ' disabled title="그룹 작업이 실행 중이거나 대기 중입니다."' : ' title="이 동작 재실행"') +
       '>이 동작 재실행</button></td></tr>';
 

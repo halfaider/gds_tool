@@ -4,12 +4,12 @@ import json
 import math
 import time
 from collections import OrderedDict
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from threading import Lock, RLock
-from typing import Any, Callable, Generator
+from typing import Any
 
 from ..setup import P
-
 
 CACHE_MAX_ENTRIES = 5000
 CACHE_EXPIRY_CLEANUP_INTERVAL = 128
@@ -193,7 +193,7 @@ class DispatchCache:
         self,
         key: str,
         value: Any,
-        ttl_seconds: int | float | None,
+        ttl_seconds: float | None,
     ) -> tuple[bool, list[str]]:
         """해당 키 잠금을 보유한 상태에서 envelope를 저장한다."""
         try:
@@ -229,7 +229,7 @@ class DispatchCache:
         self,
         key: str,
         value: Any,
-        ttl_seconds: int | float | None = None,
+        ttl_seconds: float | None = None,
     ) -> bool:
         """값을 공통 envelope로 저장해 backend 종류와 관계없이 TTL을 보장한다."""
         if not self.available:
@@ -272,7 +272,7 @@ class DispatchCache:
         self,
         key: str,
         loader: Callable[[], Any],
-        ttl_seconds: int | float,
+        ttl_seconds: float,
     ) -> tuple[Any, bool]:
         """동일 키 loader 실행을 합치고 값과 cache hit 여부를 반환한다."""
         return self.get_or_resolve(
@@ -286,7 +286,7 @@ class DispatchCache:
         self,
         key: str,
         loader: Callable[[], Any],
-        ttl_seconds: int | float,
+        ttl_seconds: float,
         validator: Callable[[Any], bool],
     ) -> tuple[Any, bool]:
         """동일 키 loader 실행을 합치고 유효한 캐시 값만 재사용한다."""
@@ -316,28 +316,6 @@ class DispatchCache:
             if removed_key != key:
                 self._delete_evicted_key(removed_key)
         return result
-
-    def refresh(
-        self,
-        key: str,
-        loader: Callable[[], Any],
-        ttl_seconds: int | float,
-    ) -> Any:
-        """기존 값을 먼저 무효화하고 같은 키의 새 값을 원자적으로 조회·저장한다."""
-        if not self.available:
-            return loader()
-
-        with self.lock(key):
-            self._delete_backend_key(key)
-            with self._state_lock:
-                self._local_entries.pop(key, None)
-            value = loader()
-            _stored, removed_keys = self._set_locked(key, value, ttl_seconds)
-
-        for removed_key in removed_keys:
-            if removed_key != key:
-                self._delete_evicted_key(removed_key)
-        return value
 
     def update(
         self,

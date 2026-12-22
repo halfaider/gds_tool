@@ -9,24 +9,24 @@ from typing import Any
 import requests
 
 from ....setup import P
-from ...utils import truncate_text
-from ..base import BaseDispatcher
+from ...config.template import TemplateRenderer, validate_dispatch_path
+from ...config.url import validate_destination_url
+from ...domain.metadata import normalize_event_metadata
+from ...domain.paths import get_folder_buffer_key
 from ...transport.http import (
+    extract_retry_after,
+    format_dispatch_error,
     join_url,
     mask_sensitive_headers,
     mask_sensitive_template,
     mask_sensitive_text,
     mask_sensitive_url,
-    send_http_request,
     read_response_limited,
-    extract_retry_after,
-    format_dispatch_error,
+    send_http_request,
 )
-from ...domain.paths import get_folder_buffer_key
-from ...domain.metadata import normalize_event_metadata
+from ...utils import format_dispatch_log_context, truncate_text
+from ..base import BaseDispatcher
 from ..request import prepare_step_request
-from ...config.template import TemplateRenderer, validate_dispatch_path
-from ...config.url import validate_destination_url
 
 
 class _RcloneRequestData(dict):
@@ -284,11 +284,16 @@ def _make_rclone_refresh_request(
 def _log_rclone_vfs_success(
     endpoint_name: str, endpoint: str, status_code: int,
     request_data: dict[str, Any], action_path: str, detail: str = '',
+    destination_dict: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """성공한 Rclone VFS 요청을 로그에 남기고 공통 결과 구조로 반환한다."""
-    P.logger.info(
-        'Rclone VFS %s completed: path="%s" status_code=%s%s',
-        endpoint_name, action_path, status_code, f' detail="{detail}"' if detail else '',
+    P.logger.debug(
+        'Rclone VFS %s completed: %s path="%s" status_code=%s%s',
+        endpoint_name,
+        format_dispatch_log_context(destination_dict or {}),
+        action_path,
+        status_code,
+        f' detail="{detail}"' if detail else '',
     )
     return {
         'status_code': status_code,
@@ -364,6 +369,7 @@ def _forget_rclone_vfs(
         action_path = relative_path
         return _log_rclone_vfs_success(
             endpoint_name, endpoint, status_code, request_data, action_path,
+            destination_dict=destination_dict,
         )
     except Exception as exc:
         status_code = getattr(exc, 'status_code', None)
@@ -376,8 +382,10 @@ def _forget_rclone_vfs(
         if not any(error_request_log.values()):
             error_request_log = request_log
         P.logger.warning(
-            'Rclone VFS %s failed: %s',
-            endpoint_name, mask_sensitive_text(exc),
+            'Rclone VFS %s failed: %s error=%s',
+            endpoint_name,
+            format_dispatch_log_context(destination_dict),
+            mask_sensitive_text(exc),
         )
         raise RcloneVFSRefreshError(
             f'Rclone VFS forget 실패 path="{relative_path}": {mask_sensitive_text(exc)}',
@@ -460,7 +468,7 @@ def _forget_rclone_vfs_batch(
         # Rclone은 실제로 제거된 항목만 forgotten 목록에 반환할 수 있다.
         return _log_rclone_vfs_success(
             'forget', endpoint, status_code, request_data,
-            f'{len(forgotten_paths)}개 경로',
+            f'{len(forgotten_paths)}개 경로', destination_dict=destination_dict,
         )
     except Exception as exc:
         status_code = getattr(exc, 'status_code', None)
@@ -473,8 +481,8 @@ def _forget_rclone_vfs_batch(
         if not any(error_request_log.values()):
             error_request_log = request_log
         P.logger.warning(
-            'Rclone VFS batch forget failed: %s',
-            mask_sensitive_text(exc),
+            'Rclone VFS batch forget failed: %s error=%s',
+            format_dispatch_log_context(destination_dict), mask_sensitive_text(exc),
         )
         raise RcloneVFSRefreshError(
             f'Rclone VFS forget 배치 실패: {mask_sensitive_text(exc)}',
@@ -574,6 +582,7 @@ def _refresh_rclone_vfs(
             action_path = refreshed_path
             return _log_rclone_vfs_success(
                 endpoint_name, endpoint, status_code, request_data, action_path,
+                destination_dict=destination_dict,
             )
 
         if last_parent_error:
@@ -601,8 +610,10 @@ def _refresh_rclone_vfs(
             failure_status = 'ERROR'
 
     P.logger.warning(
-        'Rclone VFS %s failed: %s',
-        endpoint_name, mask_sensitive_text(last_error),
+        'Rclone VFS %s failed: %s error=%s',
+        endpoint_name,
+        format_dispatch_log_context(destination_dict),
+        mask_sensitive_text(last_error),
     )
     raise RcloneVFSRefreshError(
         f'Rclone VFS {endpoint_name} 실패 path="{relative_path}": {mask_sensitive_text(last_error)}',
@@ -788,10 +799,6 @@ def execute_rclone_batch_destination(
                 json.dumps(operations, ensure_ascii=False)
             )),
         })
-        P.logger.info(
-            'Rclone VFS job completed: path="%s" events=%s',
-            folder_path, len(items),
-        )
     except Exception as exc:
         log_data.update({
             'status': getattr(exc, 'failure_status', 'ERROR'),
@@ -817,8 +824,10 @@ def execute_rclone_batch_destination(
             'retry_after': getattr(exc, 'retry_after', 0.0),
         })
         P.logger.warning(
-            'Rclone VFS job failed: path="%s" error=%s',
-            folder_path, mask_sensitive_text(exc),
+            'Rclone VFS job failed: %s path="%s" error=%s',
+            format_dispatch_log_context(destination_dict),
+            folder_path,
+            mask_sensitive_text(exc),
         )
     finally:
         log_data['elapsed_ms'] = int((time.monotonic() - started_at) * 1000)

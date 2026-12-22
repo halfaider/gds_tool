@@ -153,13 +153,19 @@ function save_pending_draft_destinations(callback) {
   });
   delete payload._draft_id;
 
-  globalSendCommandPage('dispatch_save', JSON.stringify(payload), null, null, function(ret) {
-    if (ret.ret === 'success') {
-      draft_destinations.shift();
-      save_pending_draft_destinations(callback);
-      return;
+  window.DispatchHistory.request('dispatch_save', [JSON.stringify(payload)], {
+    success: function(ret) {
+      if (ret.ret === 'success') {
+        draft_destinations.shift();
+        save_pending_draft_destinations(callback);
+        return;
+      }
+      if (typeof callback === 'function') callback(false);
+    },
+    error: function() {
+      dispatch_notify_request_error('실행 동작 저장 요청에 실패했습니다.');
+      if (typeof callback === 'function') callback(false);
     }
-    if (typeof callback === 'function') callback(false);
   });
 }
 
@@ -196,6 +202,8 @@ $('#destination_profile_id').on('change', function() {
 });
 
 $('#save_destination_btn').on('click', function() {
+  var button = $(this);
+  if (button.data('dispatchSubmitPending')) return;
   var profileId = Number($('#destination_profile_id').val());
   var selectedProfile = profiles_cache.find(function(item) {
     return Number(item.id) === profileId;
@@ -223,6 +231,7 @@ $('#save_destination_btn').on('click', function() {
     }
   };
 
+  if (!dispatch_begin_submit(button)) return;
   if (!current_group_id || current_draft_destination_id || (draft_destinations.length && !payload.id)) {
     var draft = $.extend({}, payload);
     if (current_draft_destination_id) {
@@ -242,18 +251,27 @@ $('#save_destination_btn').on('click', function() {
       return String(item.id) === String(current_group_id);
     });
     render_execution_plan(groupItem || {destinations: []});
+    dispatch_end_submit(button);
     return;
   }
 
-  globalSendCommandPage('dispatch_save', JSON.stringify(payload), null, null, function(ret) {
-    if (ret.ret === 'success') {
-      $('#destinationEditor').hide();
-      load_destinations(function() {
-        var groupItem = groups_cache.find(function(item) {
-          return String(item.id) === String(current_group_id);
+  window.DispatchHistory.request('dispatch_save', [JSON.stringify(payload)], {
+    success: function(ret) {
+      if (ret.ret === 'success') {
+        $('#destinationEditor').hide();
+        load_destinations(function() {
+          var groupItem = groups_cache.find(function(item) {
+            return String(item.id) === String(current_group_id);
+          });
+          if (groupItem) render_execution_plan(groupItem);
         });
-        if (groupItem) render_execution_plan(groupItem);
-      });
+      }
+    },
+    error: function() {
+      dispatch_notify_request_error('실행 동작 저장 요청에 실패했습니다.');
+    },
+    complete: function() {
+      dispatch_end_submit(button);
     }
   });
 });

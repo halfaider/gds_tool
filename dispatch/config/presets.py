@@ -6,7 +6,6 @@ from typing import Any
 
 import yaml
 
-
 _REPORTED_PRESET_ERRORS: dict[str, str] = {}
 
 
@@ -31,7 +30,7 @@ def _load_preset_mapping(path: Path, source_name: str) -> dict[Any, Any]:
     if data is None:
         return {}
     if not isinstance(data, dict):
-        raise ValueError(f'{source_name}은 객체 형식이어야 합니다.')
+        raise ValueError(f'{source_name}은 객체 형식이어야 합니다.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
     return data
 
 
@@ -58,7 +57,7 @@ def load_server_presets(
     presets: dict[str, dict[str, Any]] = {}
     for name, config in default_data.items():
         if not isinstance(config, dict):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
                 f'기본 Destination 프리셋 설정은 객체여야 합니다: {name}'
             )
         presets[str(name)] = dict(config)
@@ -91,7 +90,7 @@ def load_server_presets(
             ):
                 raise ValueError(f'사용할 수 없는 Destination 프리셋 이름입니다: {name}')
             if not isinstance(config, dict):
-                raise ValueError(f'Destination 프리셋 설정은 객체여야 합니다: {name}')
+                raise ValueError(f'Destination 프리셋 설정은 객체여야 합니다: {name}')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
             preset = presets.setdefault(name, {})
             _merge_preset_config(preset, config)
             preset.setdefault('label', name)

@@ -4,22 +4,22 @@ import posixpath
 import time
 from typing import Any
 
-from ..base import BaseDispatcher
 from ....setup import P
-from ...domain.metadata import normalize_event_metadata
-from ...domain.paths import get_path_module, resolve_is_folder
 from ...config.destination import get_destination_connection
 from ...config.template import validate_dispatch_path
-from ..request import prepare_step_request
-from .config import normalize_library_mappings
+from ...domain.metadata import normalize_event_metadata
+from ...domain.paths import get_path_module, resolve_is_folder
 from ...transport.http import join_url, request_json
+from ...utils import format_dispatch_log_context
+from ..base import BaseDispatcher
 from ..execution_log import (
     get_event_context,
     make_failure_log,
     make_request_log,
     update_request_log,
 )
-
+from ..request import prepare_step_request
+from .config import normalize_library_mappings
 
 KNOWN_FILE_EXTENSIONS = frozenset({
     # Documents
@@ -125,8 +125,8 @@ def _get_bookoasis_scan_data(
 
     if not is_batch and is_folder is None:
         P.logger.warning(
-            '파일/폴더 여부 판단 불가: path="%s"',
-            local_path,
+            '파일/폴더 여부 판단 불가: %s path="%s"',
+            format_dispatch_log_context(destination), local_path,
         )
     target_path = posixpath.normpath(
         _get_scan_folder_path(local_path, is_batch, is_folder)

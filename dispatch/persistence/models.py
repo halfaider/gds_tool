@@ -1,6 +1,7 @@
 """GDS Dispatch 그룹, Destination, 작업 대기열 및 이력 모델."""
 
 from datetime import datetime
+
 from ...setup import F, ModelBase, P, db
 
 
@@ -9,7 +10,7 @@ class ModelFPDispatchGroup(ModelBase):
 
     P = P
     __tablename__ = 'fp_dispatch_group'
-    __table_args__ = {'mysql_collate': 'utf8_general_ci'}
+    __table_args__ = {'mysql_collate': 'utf8_general_ci'}  # noqa: RUF012 - SQLAlchemy declarative table metadata.
     __bind_key__ = P.package_name
 
     id = db.Column(db.Integer, primary_key=True)
@@ -36,21 +37,12 @@ class ModelFPDispatchGroup(ModelBase):
         with F.app.app_context():
             return db.session.query(cls).order_by(cls.id).all()
 
-    @classmethod
-    def get_enabled_list(cls) -> list["ModelFPDispatchGroup"]:
-        """활성화된 Dispatch 그룹만 ID 순서로 조회한다."""
-        with F.app.app_context():
-            return db.session.query(cls).filter(
-                cls.enabled == True
-            ).order_by(cls.id).all()
-
-
 class ModelFPServerProfile(ModelBase):
     """여러 실행 동작에서 공유하는 서버 연결 프로필 모델."""
 
     P = P
     __tablename__ = 'fp_dispatch_server_profile'
-    __table_args__ = {'mysql_collate': 'utf8_general_ci'}
+    __table_args__ = {'mysql_collate': 'utf8_general_ci'}  # noqa: RUF012 - SQLAlchemy declarative table metadata.
     __bind_key__ = P.package_name
 
     id = db.Column(db.Integer, primary_key=True)
@@ -108,7 +100,7 @@ class ModelFPDestination(ModelBase):
 
     P = P
     __tablename__ = 'fp_dispatch_destination'
-    __table_args__ = {'mysql_collate': 'utf8_general_ci'}
+    __table_args__ = {'mysql_collate': 'utf8_general_ci'}  # noqa: RUF012 - SQLAlchemy declarative table metadata.
     __bind_key__ = P.package_name
 
     id = db.Column(db.Integer, primary_key=True)
@@ -164,15 +156,6 @@ class ModelFPDestination(ModelBase):
             ).order_by(cls.id).all()
 
     @classmethod
-    def get_enabled_list(cls) -> list["ModelFPDestination"]:
-        """활성화된 Destination을 그룹 및 실행 순서로 조회한다."""
-        with F.app.app_context():
-            return db.session.query(cls).filter(
-                cls.enabled == True,
-                cls.group_id.isnot(None),
-            ).order_by(cls.group_id, cls.sort_order, cls.id).all()
-
-    @classmethod
     def get_by_group(
         cls, group_id: int, enabled_only: bool = False,
     ) -> list["ModelFPDestination"]:
@@ -189,7 +172,7 @@ class ModelFPDispatchLog(ModelBase):
 
     P = P
     __tablename__ = 'fp_dispatch_log'
-    __table_args__ = {'mysql_collate': 'utf8_general_ci'}
+    __table_args__ = {'mysql_collate': 'utf8_general_ci'}  # noqa: RUF012 - SQLAlchemy declarative table metadata.
     __bind_key__ = P.package_name
 
     id = db.Column(db.Integer, primary_key=True)
@@ -224,7 +207,7 @@ class ModelFPDispatchJob(ModelBase):
 
     P = P
     __tablename__ = 'fp_dispatch_job'
-    __table_args__ = {'mysql_collate': 'utf8_general_ci'}
+    __table_args__ = {'mysql_collate': 'utf8_general_ci'}  # noqa: RUF012 - SQLAlchemy declarative table metadata.
     __bind_key__ = P.package_name
 
     id = db.Column(db.Integer, primary_key=True)

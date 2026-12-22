@@ -13,9 +13,18 @@ var draft_destination_seq = 0;
 var current_draft_destination_id = null;
 
 function escapeHtml(str) {
-  return String(str || '').replace(/[&<>"']/g, function(m) {
+  return String(str == null ? '' : str).replace(/[&<>"']/g, function(m) {
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m];
   });
+}
+
+function dispatch_focus_without_scroll(element) {
+  if (!element) return;
+  try {
+    element.focus({preventScroll: true});
+  } catch (error) {
+    element.focus();
+  }
 }
 
 function collect_request_settings() {
@@ -24,6 +33,26 @@ function collect_request_settings() {
     params_template: $('#destination_params_template').val() || '',
     body_template: $('#destination_body_template').val() || ''
   };
+}
+
+function dispatch_begin_submit(button) {
+  if (button.data('dispatchSubmitPending')) return false;
+  button.data('dispatchSubmitPending', true);
+  button.data('dispatchSubmitWasDisabled', button.prop('disabled'));
+  button.prop('disabled', true);
+  return true;
+}
+
+function dispatch_end_submit(button) {
+  if (!button || !button.data('dispatchSubmitPending')) return;
+  var wasDisabled = button.data('dispatchSubmitWasDisabled');
+  button.removeData('dispatchSubmitPending');
+  button.removeData('dispatchSubmitWasDisabled');
+  button.prop('disabled', !!wasDisabled);
+}
+
+function dispatch_notify_request_error(message) {
+  notify(message || '요청에 실패했습니다. 서버 연결 상태를 확인하세요.', 'danger');
 }
 
 function move_template_fields(sourceSelector, targetSelector) {
@@ -115,11 +144,7 @@ function open_action_confirm(title, message, target, note, callback) {
 
       if (focusTarget) {
         if (preserveScroll) {
-          try {
-            focusTarget.focus({preventScroll: true});
-          } catch (error) {
-            focusTarget.focus();
-          }
+          dispatch_focus_without_scroll(focusTarget);
           $(window).scrollTop(triggerScrollTop);
         } else {
           focusTarget.focus();

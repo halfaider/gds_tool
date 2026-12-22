@@ -1,12 +1,17 @@
 /* Dispatch 화면 전용 스타일 */
+.log-status-group,
+.execution-plan-order,
+.condition-count-badge {
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
 .log-status-group {
   display: inline-flex;
   align-items: center;
   overflow: hidden;
   vertical-align: middle;
-  border: 1px solid rgba(255, 255, 255, 0.3);
-  border-radius: 999px;
-  white-space: nowrap;
 }
 
 .log-status-item {
@@ -24,7 +29,6 @@
 .log-status-success { color: #28a745; }
 .log-status-failed { color: #dc3545; }
 .log-status-running { color: #17a2b8; }
-.log-status-warning { color: #ffc107; }
 .log-status-muted { color: #adb5bd; }
 .log-status-pending { color: #ced4da; }
 
@@ -41,9 +45,6 @@
   align-items: center;
   overflow: hidden;
   vertical-align: middle;
-  border: 1px solid rgba(255, 255, 255, 0.3);
-  border-radius: 999px;
-  white-space: nowrap;
 }
 
 .execution-plan-item {
@@ -60,11 +61,8 @@
 .condition-count-badge {
   display: inline-block;
   padding: 0.2rem 0.45rem;
-  border: 1px solid rgba(255, 255, 255, 0.3);
-  border-radius: 999px;
   font-size: 0.75rem;
   line-height: 1.25;
-  white-space: nowrap;
 }
 
 .condition-count-badge + .condition-count-badge {
@@ -80,18 +78,15 @@
   border: 0;
 }
 
-.event-detail-group > .card-header,
-.event-detail-group > .card-body {
-  background-color: transparent;
-}
-
 .event-detail-group > .card-header {
+  background-color: transparent;
   padding-left: 0 !important;
   padding-right: 0 !important;
   border-bottom: 0;
 }
 
 .event-detail-group > .card-body {
+  background-color: transparent;
   padding: 0 !important;
 }
 
@@ -111,16 +106,13 @@
   border-right: 0;
 }
 
-.event-detail-row > td,
-.event-detail-extra-row > td {
+.event-detail-row > td {
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
 .event-detail-group .event-detail-table td {
   min-width: 0;
-  overflow-wrap: anywhere;
-  word-break: break-word;
 }
 
 .event-detail-group .event-detail-table .event-detail-action-row > td:last-child,
@@ -178,11 +170,6 @@
 .dispatch-col-usage { width: 90px; white-space: nowrap; }
 .dispatch-profile-table { width: max-content; min-width: 100%; }
 
-@media (max-width: 576px) {
-  .dispatch-col-id { width: 40px; }
-  .dispatch-col-type { width: 90px; }
-  .dispatch-col-actions { width: auto; }
-}
 .dispatch-col-enabled { width: 60px; }
 .dispatch-col-condition { width: 150px; }
 .dispatch-col-select { width: 36px; }
@@ -198,16 +185,22 @@
 
 .dispatch-editor,
 .dispatch-template-source,
-.form-row.destination-type-settings,
+.form-row.destination-type-settings {
+  display: none;
+}
+
 .dispatch-inject-result {
   display: none;
+  max-height: 260px;
+  overflow: auto;
 }
 
 .form-row.destination-type-settings.is-visible {
   display: flex;
 }
 
-.dispatch-inject-result {
-  max-height: 260px;
-  overflow: auto;
+@media (max-width: 576px) {
+  .dispatch-col-id { width: 40px; }
+  .dispatch-col-type { width: 90px; }
+  .dispatch-col-actions { width: auto; }
 }

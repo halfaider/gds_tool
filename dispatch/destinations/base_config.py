@@ -1,9 +1,8 @@
 """Destination 설정 구현체의 공통 규약."""
 
-from typing import Any
+from typing import Any, ClassVar
 
 from ..config.url import validate_destination_url
-
 
 DEFAULT_REQUEST_FIELDS = frozenset({
     'headers_template',
@@ -25,7 +24,7 @@ class BaseDestinationConfig:
     supports_buffering = True
     supports_path_rules = True
 
-    request_steps: dict[str, frozenset[str]] = {}
+    request_steps: ClassVar[dict[str, frozenset[str]]] = {}
     operations = ({'value': 'send', 'label': '전송'},)
     default_operation = 'send'
 
@@ -34,7 +33,7 @@ class BaseDestinationConfig:
         if value is None or value == '':
             value = self.default_operation
         if not isinstance(value, str):
-            raise ValueError('배포 동작 식별자는 문자열이어야 합니다.')
+            raise ValueError('배포 동작 식별자는 문자열이어야 합니다.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
         operation = value.strip().lower()
         allowed_operations = {
             option['value'] for option in self.operations
@@ -64,7 +63,7 @@ class BaseDestinationConfig:
         if value is None:
             return {}
         if not isinstance(value, dict):
-            raise ValueError('공통 HTTP 요청 설정 형식이 올바르지 않습니다.')
+            raise ValueError('공통 HTTP 요청 설정 형식이 올바르지 않습니다.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
 
         # 저장 단계에서는 유형별 실행 지원 여부와 무관하게 입력값을 보존한다.
         # 실제 요청 단계에서 request_steps를 기준으로 사용할 필드를 제한한다.
@@ -78,7 +77,7 @@ class BaseDestinationConfig:
             if raw in (None, ''):
                 continue
             if not isinstance(raw, str):
-                raise ValueError(f'{field} 값은 문자열이어야 합니다.')
+                raise ValueError(f'{field} 값은 문자열이어야 합니다.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
             normalized[field] = raw[:max_length]
         return normalized
 
@@ -182,7 +181,7 @@ class BaseDestinationConfig:
 
 
 __all__ = [
-    'BaseDestinationConfig',
     'DEFAULT_REQUEST_FIELDS',
     'STANDARD_REQUEST_FIELDS',
+    'BaseDestinationConfig',
 ]

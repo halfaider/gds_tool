@@ -2,7 +2,6 @@
 
 from typing import Any
 
-
 PROFILE_RUNTIME_FIELDS = (
     'preset_key',
     'server_config',
@@ -23,9 +22,9 @@ def resolve_destination_config(
 ) -> dict[str, Any]:
     """서버 프로필 설정과 실행 동작별 정책을 합쳐 Dispatcher 입력을 만든다."""
     if not isinstance(destination, dict):
-        raise ValueError('실행 동작 설정 형식이 올바르지 않습니다.')
+        raise ValueError('실행 동작 설정 형식이 올바르지 않습니다.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
     if not isinstance(profile, dict):
-        raise ValueError('서버 프로필 설정을 찾을 수 없습니다.')
+        raise ValueError('서버 프로필 설정을 찾을 수 없습니다.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
 
     resolved = dict(destination)
     for field in PROFILE_RUNTIME_FIELDS:

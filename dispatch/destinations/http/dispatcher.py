@@ -2,10 +2,10 @@
 
 from typing import Any
 
-from ..base import BaseDispatcher
-from ..execution import execute_http_request
 from ...config.template import TemplateRenderer
 from ...domain.paths import get_folder_buffer_key
+from ..base import BaseDispatcher
+from ..execution import execute_http_request
 
 
 class HttpDispatcher(BaseDispatcher):

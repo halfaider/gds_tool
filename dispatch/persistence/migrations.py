@@ -1,13 +1,14 @@
 """GDS Dispatch 수동 스키마 마이그레이션 도구."""
 
+import hashlib
 import json
 import ntpath
 import os
 import sqlite3
+import tempfile
 from datetime import datetime
-from typing import Any
 from pathlib import Path
-
+from typing import Any
 
 _MIGRATION_BACKUP_PREFIXES = (
     'before_dispatch_migration',
@@ -15,9 +16,42 @@ _MIGRATION_BACKUP_PREFIXES = (
     'before_dispatch_v6_profile_reset',
     'before_dispatch_v7_migration',
     'before_dispatch_v7_preset_key_migration',
+    'before_dispatch_v8_migration',
 )
 _MIGRATION_BACKUP_MODE = 0o600
 _FP_V7_SCHEMA_MARKER = 'profile_reset_v7'
+_FP_LEGACY_DESTINATION_COLUMNS = frozenset({
+    'server_type', 'server_config', 'method', 'url_template',
+    'headers_template', 'params_template', 'body_type',
+    'body_template', 'verify_ssl',
+})
+_FP_V8_HISTORY_INDEXES = {
+    'ix_fp_dispatch_log_event_destination_latest': (
+        'fp_dispatch_log',
+        ('fp_item_id', 'destination_id', 'created_time', 'id'),
+    ),
+    'ix_fp_dispatch_log_job_destination': (
+        'fp_dispatch_log',
+        ('job_id', 'destination_id'),
+    ),
+    'ix_fp_dispatch_job_event_group': (
+        'fp_dispatch_job',
+        ('fp_item_id', 'group_id', 'id'),
+    ),
+    'ix_fp_dispatch_job_event_status': (
+        'fp_dispatch_job',
+        ('fp_item_id', 'status'),
+    ),
+}
+
+
+def _get_sqlite_logical_sha256(connection: sqlite3.Connection) -> bytes:
+    """SQLite 파일 배치 차이를 제외하고 스키마·데이터 덤프의 해시를 계산한다."""
+    digest = hashlib.sha256()
+    for statement in connection.iterdump():
+        digest.update(statement.encode('utf-8'))
+        digest.update(b'\n')
+    return digest.digest()
 
 
 def _create_migration_backup(
@@ -25,41 +59,76 @@ def _create_migration_backup(
     db_path: Path,
     backup_prefix: str,
 ) -> tuple[Path, bool]:
-    """마이그레이션별 백업을 생성하거나 기존 실패 백업을 재사용한다."""
+    """무결성이 확인된 현재 DB 스냅샷을 임시 파일에서 원자적으로 보관한다."""
     backup_pattern = f'{db_path.stem}.{backup_prefix}_*.bak'
-    existing_backups = sorted(
-        db_path.parent.glob(backup_pattern),
-        key=lambda path: path.name,
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f'.{db_path.stem}.{backup_prefix}_',
+        suffix='.tmp',
+        dir=db_path.parent,
     )
-    if existing_backups:
-        for backup_path in existing_backups:
-            if backup_path.is_symlink() or not backup_path.is_file():
-                raise OSError(
-                    f'마이그레이션 백업 파일이 일반 파일이 아닙니다: {backup_path}'
-                )
-            os.chmod(backup_path, _MIGRATION_BACKUP_MODE)
-        return existing_backups[-1], False
-
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-    backup_path = db_path.with_name(
-        f'{db_path.stem}.{backup_prefix}_{timestamp}.bak'
-    )
-    descriptor = os.open(
-        backup_path,
-        os.O_CREAT | os.O_EXCL | os.O_RDWR,
-        _MIGRATION_BACKUP_MODE,
-    )
+    temporary_path = Path(temporary_name)
+    os.fchmod(descriptor, _MIGRATION_BACKUP_MODE)
     os.close(descriptor)
 
     try:
-        backup = sqlite3.connect(backup_path)
+        backup = sqlite3.connect(temporary_path)
+        snapshot = sqlite3.connect(db_path, timeout=30)
         try:
-            connection.backup(backup)
+            snapshot.execute('PRAGMA busy_timeout=30000')
+            snapshot.backup(backup)
+            integrity = backup.execute('PRAGMA integrity_check').fetchone()
+            if integrity != ('ok',):
+                raise sqlite3.DatabaseError(
+                    f'백업 무결성 검사 실패: {integrity}'
+                )
+            digest = _get_sqlite_logical_sha256(backup)
         finally:
+            snapshot.close()
             backup.close()
-    except Exception:
-        backup_path.unlink(missing_ok=True)
-        raise
+
+        with temporary_path.open('rb') as backup_file:
+            os.fsync(backup_file.fileno())
+
+        for existing_path in sorted(
+            db_path.parent.glob(backup_pattern),
+            key=lambda path: path.name,
+        ):
+            if existing_path.is_symlink() or not existing_path.is_file():
+                raise OSError(
+                    f'마이그레이션 백업 파일이 일반 파일이 아닙니다: {existing_path}'
+                )
+            existing = _connect_sqlite_readonly(existing_path)
+            try:
+                existing_integrity = existing.execute(
+                    'PRAGMA integrity_check',
+                ).fetchone()
+                existing_digest = (
+                    _get_sqlite_logical_sha256(existing)
+                    if existing_integrity == ('ok',) else None
+                )
+            except sqlite3.DatabaseError:
+                continue
+            finally:
+                existing.close()
+            if (
+                existing_integrity == ('ok',)
+                and existing_digest == digest
+            ):
+                os.chmod(existing_path, _MIGRATION_BACKUP_MODE)
+                return existing_path, False
+
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        backup_path = db_path.with_name(
+            f'{db_path.stem}.{backup_prefix}_{timestamp}.bak'
+        )
+        os.replace(temporary_path, backup_path)
+        directory_fd = os.open(db_path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
     return backup_path, True
 
@@ -87,6 +156,7 @@ def cleanup_fp_migration_backups(db_file: str | Path) -> list[Path]:
     """검증 완료된 DB의 단계별 중복 백업을 정리하고 최신 백업을 보존한다."""
     db_path = Path(db_file)
     removed_backups = []
+    backup_groups = []
 
     for backup_prefix in _MIGRATION_BACKUP_PREFIXES:
         backup_pattern = f'{db_path.stem}.{backup_prefix}_*.bak'
@@ -102,6 +172,11 @@ def cleanup_fp_migration_backups(db_file: str | Path) -> list[Path]:
             )
 
         regular_backups = [path for path in backups if path.is_file()]
+        backup_groups.append(regular_backups)
+
+    # 모든 백업 그룹을 먼저 검사해 뒤쪽 그룹의 위험 요소 때문에
+    # 앞쪽 그룹만 부분적으로 삭제되는 상황을 방지한다.
+    for regular_backups in backup_groups:
         for backup_path in regular_backups[:-1]:
             backup_path.unlink()
             removed_backups.append(backup_path)
@@ -194,6 +269,40 @@ def _get_sqlite_table_columns(
     }
 
 
+def _has_valid_sqlite_index(
+    connection: sqlite3.Connection,
+    index_name: str,
+    table_name: str,
+    expected_columns: tuple[str, ...],
+) -> bool:
+    """인덱스 존재, 일반 인덱스 속성 및 컬럼 순서를 공통 규칙으로 확인한다."""
+    quoted_table = table_name.replace('"', '""')
+    quoted_index = index_name.replace('"', '""')
+    index = next((
+        row for row in connection.execute(
+            f'PRAGMA index_list("{quoted_table}")'
+        )
+        if row[1] == index_name
+    ), None)
+    if index is None or index[2] != 0 or index[4] != 0:
+        return False
+    actual_columns = tuple(
+        row[2]
+        for row in connection.execute(
+            f'PRAGMA index_info("{quoted_index}")'
+        )
+    )
+    return actual_columns == expected_columns
+
+
+def _connect_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
+    """검증·점검용 SQLite 연결을 읽기 전용 모드로 연다."""
+    uri = f'{db_path.resolve().as_uri()}?mode=ro'
+    connection = sqlite3.connect(uri, uri=True, timeout=30)
+    connection.execute('PRAGMA busy_timeout=30000')
+    return connection
+
+
 def _set_sqlite_autoincrement_sequence(
     connection: sqlite3.Connection,
     table_name: str,
@@ -238,6 +347,40 @@ def _is_fp_v7_configuration_reset(
         (_FP_V7_SCHEMA_MARKER, 'profile_reset_v6', _FP_V7_SCHEMA_MARKER),
     ).fetchone()
     return marker is not None and marker[0] == '1'
+
+
+def _has_normalized_fp_v7_configuration(
+    connection: sqlite3.Connection,
+    tables: set[str],
+) -> bool:
+    """초기화 표식이 없어도 프로필 기반 v7 설정 스키마가 완성됐는지 확인한다."""
+    required_tables = {
+        'fp_dispatch_group', 'fp_dispatch_server_profile',
+        'fp_dispatch_destination', 'fp_dispatch_job',
+        'fp_dispatch_schema_meta',
+    }
+    if not required_tables.issubset(tables):
+        return False
+
+    profile_columns = _get_sqlite_table_columns(
+        connection, 'fp_dispatch_server_profile',
+    )
+    destination_columns = _get_sqlite_table_columns(
+        connection, 'fp_dispatch_destination',
+    )
+    job_columns = _get_sqlite_table_columns(connection, 'fp_dispatch_job')
+    legacy_profile_columns = _FP_LEGACY_DESTINATION_COLUMNS
+    return (
+        {'preset_key', 'path_rules'}.issubset(profile_columns)
+        and 'server_type' not in profile_columns
+        and _has_valid_sqlite_index(
+            connection, 'ix_fp_dispatch_server_profile_preset_key',
+            'fp_dispatch_server_profile', ('preset_key',),
+        )
+        and {'profile_id', 'buffer', 'operation'}.issubset(destination_columns)
+        and not ({'path_rules', 'description'} | legacy_profile_columns) & destination_columns
+        and {'destination_orders', 'buffer_state'}.issubset(job_columns)
+    )
 
 
 def _ensure_fp_v7_destination_order_snapshot(
@@ -367,32 +510,6 @@ def _ensure_fp_v7_destination_operation(
         )
 
 
-def _has_valid_fp_v7_profile_preset_key_index(
-    connection: sqlite3.Connection,
-) -> bool:
-    """서버 프로필의 preset_key 단일 컬럼 인덱스가 ORM 정의와 일치하는지 확인한다."""
-    index_name = 'ix_fp_dispatch_server_profile_preset_key'
-    index = next(
-        (
-            row for row in connection.execute(
-                'PRAGMA index_list("fp_dispatch_server_profile")'
-            )
-            if row[1] == index_name
-        ),
-        None,
-    )
-    if index is None or index[2] != 0 or index[4] != 0:
-        return False
-
-    columns = [
-        row[2]
-        for row in connection.execute(
-            f'PRAGMA index_info("{index_name}")'
-        )
-    ]
-    return columns == ['preset_key']
-
-
 def _ensure_fp_v7_profile_preset_key(
     connection: sqlite3.Connection,
     changes: list[str],
@@ -422,7 +539,12 @@ def _ensure_fp_v7_profile_preset_key(
     connection.execute(
         'DROP INDEX IF EXISTS ix_fp_dispatch_server_profile_server_type'
     )
-    if not _has_valid_fp_v7_profile_preset_key_index(connection):
+    if not _has_valid_sqlite_index(
+        connection,
+        'ix_fp_dispatch_server_profile_preset_key',
+        'fp_dispatch_server_profile',
+        ('preset_key',),
+    ):
         connection.execute(
             'DROP INDEX IF EXISTS ix_fp_dispatch_server_profile_preset_key'
         )
@@ -582,7 +704,9 @@ def _decode_profile_path_rules(value: Any, source: str) -> list[dict[str, str]]:
             or not isinstance(rule.get('from', ''), str)
             or not isinstance(rule.get('to', ''), str)
         ):
-            raise RuntimeError(f'{source}의 경로 치환 규칙 형식이 올바르지 않습니다.')
+            raise RuntimeError(  # noqa: TRY004 - 손상된 저장 설정은 마이그레이션 오류로 전달한다.
+                f'{source}의 경로 치환 규칙 형식이 올바르지 않습니다.'
+            )
         source_path = rule.get('from', '').strip()
         target_path = rule.get('to', '').strip()
         if not source_path:
@@ -660,11 +784,7 @@ def _reset_fp_v7_dispatch_configuration(
     destination_columns = _get_sqlite_table_columns(
         connection, 'fp_dispatch_destination',
     )
-    legacy_columns = {
-        'server_type', 'server_config', 'method', 'url_template',
-        'headers_template', 'params_template', 'body_type',
-        'body_template', 'verify_ssl',
-    }
+    legacy_columns = _FP_LEGACY_DESTINATION_COLUMNS
     normalized = (
         'fp_dispatch_server_profile' in tables
         and {'profile_id', 'buffer'}.issubset(destination_columns)
@@ -740,7 +860,7 @@ def _reset_fp_v7_dispatch_configuration(
                     '과거 작업의 Destination ID 스냅샷 JSON이 손상되었습니다.'
                 ) from exc
             if not isinstance(job_destination_ids, list):
-                raise RuntimeError(
+                raise RuntimeError(  # noqa: TRY004 - 저장된 이력 손상은 마이그레이션 오류다.
                     '과거 작업의 Destination ID 스냅샷은 JSON 배열이어야 합니다.'
                 )
             try:
@@ -838,8 +958,10 @@ def _reset_fp_v7_dispatch_configuration(
             if 'dispatch_retry_at' in item_columns:
                 retry_assignments.append('dispatch_retry_at = NULL')
             assignments = [
-                "dispatch_status = CASE WHEN dispatch_status = 'PENDING' "
-                "THEN 'ENQUEUED' ELSE dispatch_status END",
+                (
+                    "dispatch_status = CASE WHEN dispatch_status = 'PENDING' "
+                    "THEN 'ENQUEUED' ELSE dispatch_status END"
+                ),
                 *retry_assignments,
             ]
             connection.execute(
@@ -1011,6 +1133,229 @@ def _ensure_fp_v7_dispatch_buffer_state(
     changes.append('컬럼 추가: fp_dispatch_job.buffer_state')
 
 
+def _inspect_fp_v7_migration_state(
+    connection: sqlite3.Connection,
+) -> dict[str, Any]:
+    """v7 마이그레이션 분기 판단에 필요한 테이블·컬럼 상태를 수집한다."""
+    tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if 'fp_dispatch_destination' not in tables and 'fp_destination' not in tables:
+        raise RuntimeError('마이그레이션 대상 Destination 테이블이 없습니다.')
+
+    destination_table = (
+        'fp_dispatch_destination'
+        if 'fp_dispatch_destination' in tables else 'fp_destination'
+    )
+    destination_columns = _get_sqlite_table_columns(
+        connection, destination_table,
+    )
+    profile_columns = (
+        _get_sqlite_table_columns(connection, 'fp_dispatch_server_profile')
+        if 'fp_dispatch_server_profile' in tables else set()
+    )
+    job_columns = (
+        _get_sqlite_table_columns(connection, 'fp_dispatch_job')
+        if 'fp_dispatch_job' in tables else set()
+    )
+
+    return {
+        'tables': tables,
+        'destination_columns': destination_columns,
+        'profile_columns': profile_columns,
+        'job_columns': job_columns,
+        'configuration_reset': (
+            'fp_dispatch_destination' in tables
+            and _is_fp_v7_configuration_reset(
+                connection, tables, 'fp_dispatch_destination',
+            )
+        ),
+        'preset_key_index_valid': (
+            'fp_dispatch_server_profile' in tables
+            and _has_valid_sqlite_index(
+                connection,
+                'ix_fp_dispatch_server_profile_preset_key',
+                'fp_dispatch_server_profile',
+                ('preset_key',),
+            )
+        ),
+        'normalized_configuration': _has_normalized_fp_v7_configuration(
+            connection, tables,
+        ),
+    }
+
+
+def _initialize_pristine_fp_v7_schema_marker(
+    connection: sqlite3.Connection,
+) -> bool:
+    """신규 설치의 빈 프로필 기반 스키마에 v7 초기화 표식을 만든다."""
+    tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    required_tables = {
+        'fp_dispatch_group', 'fp_dispatch_server_profile',
+        'fp_dispatch_destination', 'fp_dispatch_job', 'fp_dispatch_log',
+        'fp_item',
+    }
+    if (
+        not required_tables.issubset(tables)
+        or 'fp_dispatch_schema_meta' in tables
+        or 'fp_destination' in tables
+    ):
+        return False
+
+    # 신규 설치는 ORM이 만든 프로필·그룹·동작·작업·로그 테이블이 모두 비어 있다.
+    # 기존 DB의 불완전한 마이그레이션이나 사용자 데이터는 자동 복구하지 않는다.
+    for table_name in required_tables:
+        quoted_name = table_name.replace('"', '""')
+        if connection.execute(
+            f'SELECT 1 FROM "{quoted_name}" LIMIT 1'
+        ).fetchone() is not None:
+            return False
+
+    profile_columns = _get_sqlite_table_columns(
+        connection, 'fp_dispatch_server_profile',
+    )
+    destination_columns = _get_sqlite_table_columns(
+        connection, 'fp_dispatch_destination',
+    )
+    if not (
+        {'preset_key', 'path_rules'}.issubset(profile_columns)
+        and {'profile_id', 'buffer', 'operation'}.issubset(destination_columns)
+        and 'server_type' not in profile_columns
+    ):
+        return False
+
+    connection.execute(
+        'CREATE TABLE fp_dispatch_schema_meta ('
+        'key VARCHAR(64) PRIMARY KEY, value VARCHAR(255) NOT NULL)'
+    )
+    connection.execute(
+        'INSERT INTO fp_dispatch_schema_meta (key, value) VALUES (?, ?)',
+        (_FP_V7_SCHEMA_MARKER, '1'),
+    )
+    return True
+
+
+def _restore_fp_v7_configuration_marker(
+    connection: sqlite3.Connection,
+    db_path: Path,
+    state: dict[str, Any],
+    changes: list[str],
+) -> bool:
+    """완성된 v7 설정의 누락 표식을 백업 후 복구하고 선행 백업 여부를 반환한다."""
+    if state['configuration_reset']:
+        return False
+
+    if state['normalized_configuration']:
+        backup_path, backup_created = _create_migration_backup(
+            connection, db_path, 'before_dispatch_v7_migration',
+        )
+        backup_action = '생성' if backup_created else '재사용'
+        changes.append(
+            f'v7 표식 복구 전 백업 {backup_action}: {backup_path}'
+        )
+        connection.execute(
+            'INSERT OR REPLACE INTO fp_dispatch_schema_meta (key, value) '
+            'VALUES (?, ?)',
+            (_FP_V7_SCHEMA_MARKER, '1'),
+        )
+        state['configuration_reset'] = True
+        changes.append('완료된 v7 프로필 설정을 확인해 초기화 표식을 복구')
+        return True
+
+    if (
+        'fp_dispatch_server_profile' in state['tables']
+        and (
+            {'preset_key', 'path_rules'} & state['profile_columns']
+            or 'profile_id' in state['destination_columns']
+        )
+    ):
+        raise RuntimeError(
+            'v7 초기화 표식이 없고 프로필 기반 설정 스키마도 완전하지 않습니다. '
+            '설정을 자동 초기화하지 않고 수동 복구가 필요합니다.'
+        )
+
+    return False
+
+
+def _is_fp_v7_migration_complete(state: dict[str, Any]) -> bool:
+    """현재 DB가 v7 필수 구조를 모두 갖춰 추가 변경이 필요 없는지 판정한다."""
+    destination_columns = state['destination_columns']
+    profile_columns = state['profile_columns']
+    job_columns = state['job_columns']
+    legacy_columns = _FP_LEGACY_DESTINATION_COLUMNS
+    return (
+        'fp_destination' not in state['tables']
+        and 'fp_dispatch_server_profile' in state['tables']
+        and {'profile_id', 'buffer', 'operation'}.issubset(destination_columns)
+        and 'preset_key' in profile_columns
+        and 'server_type' not in profile_columns
+        and 'path_rules' in profile_columns
+        and state['preset_key_index_valid']
+        and 'path_rules' not in destination_columns
+        and 'description' not in destination_columns
+        and not (legacy_columns & destination_columns)
+        and state['configuration_reset']
+        and {'destination_orders', 'buffer_state'}.issubset(job_columns)
+    )
+
+
+def _apply_fp_v7_migration_steps(
+    connection: sqlite3.Connection,
+    db_path: Path,
+    state: dict[str, Any],
+    changes: list[str],
+    backup_ready: bool,
+) -> None:
+    """v7 스키마 변경을 기존 순서대로 적용하고 표식·참조 무결성을 확인한다."""
+    profile_columns = state['profile_columns']
+    configuration_reset = state['configuration_reset']
+
+    if configuration_reset and (
+        'server_type' in profile_columns
+        and 'preset_key' not in profile_columns
+    ):
+        preset_key_backup, preset_key_backup_created = _create_migration_backup(
+            connection, db_path, 'before_dispatch_v7_preset_key_migration',
+        )
+        backup_action = '생성' if preset_key_backup_created else '재사용'
+        changes.append(
+            f'preset_key 컬럼 변경 전 백업 {backup_action}: {preset_key_backup}'
+        )
+
+    if not backup_ready:
+        backup_path, backup_created = _create_migration_backup(
+            connection, db_path, 'before_dispatch_v7_migration',
+        )
+        backup_action = '생성' if backup_created else '재사용'
+        changes.append(f'v7 마이그레이션 전 백업 {backup_action}: {backup_path}')
+
+    if not configuration_reset:
+        _reset_fp_v7_dispatch_configuration(connection, changes)
+    _ensure_fp_v7_destination_order_snapshot(connection, changes)
+    _ensure_fp_v7_destination_operation(connection, changes)
+    _ensure_fp_v7_profile_preset_key(connection, changes)
+    _ensure_fp_v7_profile_path_rules(connection, changes)
+    _ensure_fp_v7_destination_description_removed(connection, changes)
+    _ensure_fp_v7_dispatch_buffer_state(connection, changes)
+    connection.execute(
+        'INSERT OR REPLACE INTO fp_dispatch_schema_meta (key, value) '
+        'VALUES (?, ?)',
+        (_FP_V7_SCHEMA_MARKER, '1'),
+    )
+
+    violations = connection.execute('PRAGMA foreign_key_check').fetchall()
+    if violations:
+        raise RuntimeError(
+            f'v7 Dispatch 참조 무결성 검사에 실패했습니다: {violations[:10]}'
+        )
+
+
 def migrate_fp_v6_to_v7(db_file: str | Path) -> list[str]:
     """기존 v6 DB를 프로필 기반 Dispatch와 실행 순서 스냅샷을 포함한 v7로 전환한다."""
     db_path = Path(db_file)
@@ -1020,103 +1365,26 @@ def migrate_fp_v6_to_v7(db_file: str | Path) -> list[str]:
     connection = sqlite3.connect(db_path, timeout=30)
     try:
         connection.execute('PRAGMA busy_timeout=30000')
-        tables = {
-            row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        }
-        if 'fp_dispatch_destination' not in tables and 'fp_destination' not in tables:
-            raise RuntimeError('마이그레이션 대상 Destination 테이블이 없습니다.')
-
-        destination_table = (
-            'fp_dispatch_destination'
-            if 'fp_dispatch_destination' in tables else 'fp_destination'
-        )
-        destination_columns = _get_sqlite_table_columns(
-            connection, destination_table,
-        )
-        legacy_columns = {
-            'server_type', 'server_config', 'method', 'url_template',
-            'headers_template', 'params_template', 'body_type',
-            'body_template', 'verify_ssl',
-        }
-        configuration_reset = (
-            'fp_dispatch_destination' in tables
-            and _is_fp_v7_configuration_reset(
-                connection, tables, 'fp_dispatch_destination',
-            )
-        )
-        job_columns = (
-            _get_sqlite_table_columns(connection, 'fp_dispatch_job')
-            if 'fp_dispatch_job' in tables else set()
-        )
-        profile_columns = (
-            _get_sqlite_table_columns(connection, 'fp_dispatch_server_profile')
-            if 'fp_dispatch_server_profile' in tables else set()
-        )
-        preset_key_index_exists = (
-            'fp_dispatch_server_profile' in tables
-            and _has_valid_fp_v7_profile_preset_key_index(connection)
-        )
-        if (
-            'fp_destination' not in tables
-            and 'fp_dispatch_server_profile' in tables
-            and {'profile_id', 'buffer', 'operation'}.issubset(destination_columns)
-            and 'preset_key' in profile_columns
-            and 'server_type' not in profile_columns
-            and 'path_rules' in profile_columns
-            and preset_key_index_exists
-            and 'path_rules' not in destination_columns
-            and 'description' not in destination_columns
-            and not (legacy_columns & destination_columns)
-            and configuration_reset
-            and {'destination_orders', 'buffer_state'}.issubset(job_columns)
-        ):
-            return []
-
+        connection.execute('BEGIN IMMEDIATE')
         changes = []
-        if configuration_reset and (
-            'server_type' in profile_columns
-            and 'preset_key' not in profile_columns
-        ):
-            preset_key_backup, preset_key_backup_created = _create_migration_backup(
-                connection, db_path, 'before_dispatch_v7_preset_key_migration',
-            )
-            backup_action = '생성' if preset_key_backup_created else '재사용'
-            changes.append(
-                f'preset_key 컬럼 변경 전 백업 {backup_action}: {preset_key_backup}'
-            )
-
-        backup_path, backup_created = _create_migration_backup(
-            connection, db_path, 'before_dispatch_v7_migration',
+        if _initialize_pristine_fp_v7_schema_marker(connection):
+            changes.append('신규 설치의 빈 프로필 기반 스키마 초기화 표식 생성')
+        state = _inspect_fp_v7_migration_state(connection)
+        backup_ready = _restore_fp_v7_configuration_marker(
+            connection, db_path, state, changes,
         )
-        backup_action = '생성' if backup_created else '재사용'
-        changes.append(f'v7 마이그레이션 전 백업 {backup_action}: {backup_path}')
-        try:
-            connection.execute('BEGIN IMMEDIATE')
-            if not configuration_reset:
-                _reset_fp_v7_dispatch_configuration(connection, changes)
-            _ensure_fp_v7_destination_order_snapshot(connection, changes)
-            _ensure_fp_v7_destination_operation(connection, changes)
-            _ensure_fp_v7_profile_preset_key(connection, changes)
-            _ensure_fp_v7_profile_path_rules(connection, changes)
-            _ensure_fp_v7_destination_description_removed(connection, changes)
-            _ensure_fp_v7_dispatch_buffer_state(connection, changes)
-            connection.execute(
-                'INSERT OR REPLACE INTO fp_dispatch_schema_meta (key, value) '
-                'VALUES (?, ?)',
-                (_FP_V7_SCHEMA_MARKER, '1'),
-            )
-            violations = connection.execute('PRAGMA foreign_key_check').fetchall()
-            if violations:
-                raise RuntimeError(
-                    f'v7 Dispatch 참조 무결성 검사에 실패했습니다: {violations[:10]}'
-                )
+        if _is_fp_v7_migration_complete(state):
             connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
+            return changes
+
+        _apply_fp_v7_migration_steps(
+            connection, db_path, state, changes, backup_ready,
+        )
+        connection.commit()
         return changes
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
 
@@ -1167,15 +1435,10 @@ def validate_fp_v7_schema(db_file: str | Path) -> None:
             'dispatch_failure_logged',
         },
     }
-    legacy_destination_columns = {
-        'server_type', 'server_config', 'method', 'url_template',
-        'headers_template', 'params_template', 'body_type',
-        'body_template', 'verify_ssl',
-    }
+    legacy_destination_columns = _FP_LEGACY_DESTINATION_COLUMNS
 
-    connection = sqlite3.connect(db_path, timeout=30)
+    connection = _connect_sqlite_readonly(db_path)
     try:
-        connection.execute('PRAGMA busy_timeout=30000')
         tables = {
             row[0] for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
@@ -1251,7 +1514,7 @@ def validate_fp_v7_schema(db_file: str | Path) -> None:
                     f'작업 {job_id}의 버퍼 상태 JSON이 손상되었습니다.'
                 ) from exc
             if not isinstance(buffer_state, dict):
-                raise RuntimeError(
+                raise RuntimeError(  # noqa: TRY004 - 저장된 버퍼 상태 손상은 마이그레이션 오류다.
                     f'작업 {job_id}의 버퍼 상태는 JSON 객체여야 합니다.'
                 )
             for order, stage_state in buffer_state.items():
@@ -1282,7 +1545,10 @@ def validate_fp_v7_schema(db_file: str | Path) -> None:
                 'fp_dispatch_server_profile.server_type가 남아 있습니다. '
                 'preset_key 컬럼 마이그레이션을 완료해야 합니다.'
             )
-        if not _has_valid_fp_v7_profile_preset_key_index(connection):
+        if not _has_valid_sqlite_index(
+            connection, 'ix_fp_dispatch_server_profile_preset_key',
+            'fp_dispatch_server_profile', ('preset_key',),
+        ):
             raise RuntimeError(
                 'fp_dispatch_server_profile.preset_key 인덱스가 없거나 컬럼 구성이 올바르지 않습니다.'
             )
@@ -1360,6 +1626,108 @@ def validate_fp_v7_schema(db_file: str | Path) -> None:
             raise RuntimeError(
                 f'DB 외래 키 무결성 검사에 실패했습니다: {foreign_key_errors[:10]}'
             )
+    finally:
+        connection.close()
+
+
+def _ensure_fp_v8_history_query_indexes(
+    connection: sqlite3.Connection,
+    changes: list[str],
+) -> None:
+    """실행 이력 필터와 최신 로그 조회에 필요한 v8 복합 인덱스를 보장한다."""
+    for index_name, (table_name, expected_columns) in _FP_V8_HISTORY_INDEXES.items():
+        table_columns = _get_sqlite_table_columns(connection, table_name)
+        missing_columns = set(expected_columns) - table_columns
+        if missing_columns:
+            raise RuntimeError(
+                f'{table_name} 실행 이력 인덱스 필수 컬럼이 없습니다: '
+                + ', '.join(sorted(missing_columns))
+            )
+
+        if _has_valid_sqlite_index(
+            connection, index_name, table_name, expected_columns,
+        ):
+            continue
+
+        existing = connection.execute(
+            'SELECT type FROM sqlite_master WHERE name = ?',
+            (index_name,),
+        ).fetchone()
+        if existing is not None:
+            if existing[0] != 'index':
+                raise RuntimeError(
+                    f'v8 인덱스 이름이 다른 DB 객체와 충돌합니다: {index_name}'
+                )
+            connection.execute(f'DROP INDEX "{index_name}"')
+            changes.append(f'잘못된 인덱스 재생성: {index_name}')
+
+        columns_sql = ', '.join(f'"{column}"' for column in expected_columns)
+        connection.execute(
+            f'CREATE INDEX "{index_name}" ON "{table_name}" ({columns_sql})'
+        )
+        changes.append(f'v8 실행 이력 조회 인덱스 생성: {index_name}')
+
+
+def _fp_v8_history_query_indexes_need_update(
+    connection: sqlite3.Connection,
+) -> bool:
+    """v8 실행 이력 인덱스가 누락되거나 정의가 다른지 확인한다."""
+    return any(
+        not _has_valid_sqlite_index(
+            connection, index_name, table_name, expected_columns,
+        )
+        for index_name, (table_name, expected_columns) in _FP_V8_HISTORY_INDEXES.items()
+    )
+
+
+def migrate_fp_v7_to_v8(db_file: str | Path) -> list[str]:
+    """v7 실행 이력 조회용 복합 인덱스를 추가해 v8로 전환한다."""
+    db_path = Path(db_file)
+    if not db_path.is_file():
+        raise FileNotFoundError(f'GDS Tool DB 파일을 찾을 수 없습니다: {db_path}')
+
+    connection = sqlite3.connect(db_path, timeout=30)
+    try:
+        connection.execute('PRAGMA busy_timeout=30000')
+        connection.execute('BEGIN IMMEDIATE')
+        # 쓰기 잠금을 먼저 확보해 스키마 검증과 인덱스 생성 사이의 경쟁 변경을 막는다.
+        validate_fp_v7_schema(db_path)
+        changes = []
+        if _fp_v8_history_query_indexes_need_update(connection):
+            backup_path, backup_created = _create_migration_backup(
+                connection, db_path, 'before_dispatch_v8_migration',
+            )
+            backup_action = '생성' if backup_created else '재사용'
+            changes.append(f'v8 마이그레이션 전 백업 {backup_action}: {backup_path}')
+            _ensure_fp_v8_history_query_indexes(connection, changes)
+        connection.commit()
+        return changes
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def validate_fp_v8_schema(
+    db_file: str | Path,
+    *,
+    validate_base_schema: bool = True,
+) -> None:
+    """v7 스키마 검증에 더해 v8 실행 이력 조회 인덱스를 확인한다."""
+    db_path = Path(db_file)
+    if validate_base_schema:
+        validate_fp_v7_schema(db_path)
+
+    connection = _connect_sqlite_readonly(db_path)
+    try:
+        for index_name, (table_name, expected_columns) in _FP_V8_HISTORY_INDEXES.items():
+            if not _has_valid_sqlite_index(
+                connection, index_name, table_name, expected_columns,
+            ):
+                raise RuntimeError(
+                    f'{index_name} v8 실행 이력 조회 인덱스가 없거나 구성이 올바르지 않습니다.'
+                )
     finally:
         connection.close()
 

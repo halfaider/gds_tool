@@ -44,7 +44,7 @@ def normalize_buffer_settings(
     if value is None:
         value = {}
     if not isinstance(value, dict):
-        raise ValueError('버퍼 설정 형식이 올바르지 않습니다.')
+        raise ValueError('버퍼 설정 형식이 올바르지 않습니다.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
     preset = preset if isinstance(preset, dict) else {}
     dispatcher_type = str(preset.get('dispatcher_type') or 'http')
     config = destination_config or get_destination_config(dispatcher_type, preset)
@@ -69,7 +69,7 @@ def normalize_buffer_settings(
         else raw_interval
     )
     if isinstance(interval_value, bool):
-        raise ValueError('버퍼 대기 시간은 숫자로 입력하세요.')
+        raise ValueError('버퍼 대기 시간은 숫자로 입력하세요.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
     try:
         interval = float(interval_value)
     except (TypeError, ValueError) as exc:

@@ -4,12 +4,11 @@ import json
 import time
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
 from ..config.template import TemplateRenderer
-from ..utils import truncate_text
 from ..transport.http import (
     extract_retry_after_details,
     format_dispatch_error,
@@ -17,6 +16,7 @@ from ..transport.http import (
     mask_sensitive_text,
     mask_sensitive_url,
 )
+from ..utils import truncate_text
 
 
 def get_event_context(
@@ -57,13 +57,22 @@ def make_request_log(
 ) -> dict[str, Any]:
     """비밀정보를 마스킹한 공통 요청 로그를 만든다."""
     log_data = get_event_context(destination, item, raw)
+    request_url = str(url or '')
+    if params:
+        parts = urlsplit(request_url)
+        combined_query = parse_qsl(parts.query, keep_blank_values=True)
+        combined_query.extend(parse_qsl(
+            urlencode(params, doseq=True), keep_blank_values=True,
+        ))
+        request_url = urlunsplit((
+            parts.scheme, parts.netloc, parts.path,
+            urlencode(combined_query, doseq=True), parts.fragment,
+        ))
     log_data.update({
         'status': 'ERROR',
         'status_code': None,
         'request_method': str(method or 'GET').upper(),
-        'request_url': mask_sensitive_url(
-            url + (('?' + urlencode(params, doseq=True)) if params else '')
-        ),
+        'request_url': mask_sensitive_url(request_url),
         'request_headers': mask_sensitive_headers(headers or {}),
         'request_body': truncate_text(mask_sensitive_text(
             json.dumps(body, ensure_ascii=False) if body is not None else ''
@@ -83,6 +92,24 @@ def update_request_log(
     log_data['status_code'] = status_code
     log_data['status'] = 'SUCCESS' if 200 <= status_code < 300 else 'FAIL'
     log_data['response_data'] = truncate_text(mask_sensitive_text(response_text))
+    try:
+        response_payload = json.loads(response_text or '')
+    except (TypeError, ValueError):
+        response_payload = None
+    if (
+        200 <= status_code < 300
+        and isinstance(response_payload, dict)
+        and response_payload.get('success') is False
+    ):
+        detail = next((
+            str(response_payload[key]).strip()
+            for key in ('message', 'error', 'detail')
+            if response_payload.get(key) not in (None, '')
+        ), '응답 본문에서 success=false를 반환했습니다.')
+        log_data['status'] = 'FAIL'
+        log_data['error_message'] = format_dispatch_error(
+            'FAIL', detail, status_code=status_code,
+        )
     if status_code < 200 or status_code >= 300:
         log_data['error_message'] = format_dispatch_error(
             log_data['status'], status_code=status_code,

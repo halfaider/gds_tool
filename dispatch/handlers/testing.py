@@ -5,8 +5,7 @@ from typing import Any
 
 from ...model import ModelFPItem
 from ...setup import F, P
-from ..core.dispatch import dispatch_event
-from ..core.ingress import simulate_manual_inject
+from ..core.ingress import dispatch_event, simulate_manual_inject
 from ..core.runner import run_single_dispatch
 from ..domain.metadata import normalize_event_metadata
 from .payload import parse_json_object

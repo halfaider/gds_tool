@@ -4,7 +4,6 @@ from typing import Any
 
 from .base_config import BaseDestinationConfig
 
-
 DESTINATION_CONFIG_REGISTRY: dict[str, type[BaseDestinationConfig]] = {}
 _BUILTIN_CONFIGS_LOADED = False
 
@@ -98,6 +97,13 @@ def get_destination_ui_options(
         if buffer_interval is None:
             buffer_interval = config.default_buffer_interval
 
+        supports_body_template = (
+            bool(config.uses_http_templates)
+            or any(
+                'body_template' in fields
+                for fields in config.request_steps.values()
+            )
+        )
         option.update({
             'destination_ui_type': config.destination_ui_type,
             'operations': [dict(item) for item in config.operations],
@@ -108,13 +114,15 @@ def get_destination_ui_options(
             ),
             'default_buffer_interval': buffer_interval,
         })
+        if not supports_body_template:
+            option['supports_body_template'] = False
 
     return options
 
 
 __all__ = [
-    'BaseDestinationConfig',
     'DESTINATION_CONFIG_REGISTRY',
+    'BaseDestinationConfig',
     'get_destination_config',
     'get_destination_ui_options',
     'register_destination_config',

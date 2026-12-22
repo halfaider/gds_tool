@@ -5,7 +5,8 @@ from typing import Any
 
 import requests
 
-from ..base import BaseDispatcher
+from ...config.destination import get_destination_connection
+from ...config.template import validate_dispatch_path
 from ...transport.http import (
     format_dispatch_error,
     get_header_value,
@@ -13,21 +14,20 @@ from ...transport.http import (
     mask_sensitive_text,
     request_json,
 )
-from ...config.destination import get_destination_connection
-from ...config.template import validate_dispatch_path
-from ..request import prepare_step_request
+from ..base import BaseDispatcher
 from ..execution_log import (
     get_event_context,
     make_failure_log,
     make_request_log,
     update_request_log,
 )
+from ..request import prepare_step_request
 
 
 def _get_scan_path(local_path: Any) -> str:
     """Kavita 스캔 API에 전달할 비어 있지 않은 로컬 경로를 반환한다."""
     target_path = validate_dispatch_path(
-        str(local_path or '').rstrip('/\\\\'),
+        str(local_path or '').rstrip('/\\'),
         allow_empty=True,
     )
     if not target_path.strip():

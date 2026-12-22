@@ -11,7 +11,6 @@ from urllib.parse import quote
 
 from ...transport.http import join_url, request_json
 
-
 METADATA_EXTENSIONS = frozenset({'.nfo', '.yaml', '.yml', '.json'})
 SCOPE_METADATA_FILES = {
     'show': frozenset({'tvshow.nfo', 'show.yaml', 'info.json'}),
@@ -654,7 +653,7 @@ class PlexMetadataResolver:
                 request_url, params=request_params,
             )
         if not isinstance(response_data, dict):
-            raise RuntimeError(f'Plex API 응답 형식이 올바르지 않습니다: {path}')
+            raise RuntimeError(f'Plex API 응답 형식이 올바르지 않습니다: {path}')  # noqa: TRY004 - 외부 API 응답 손상은 런타임 오류다.
         return response_data
 
     def _get_section_context(

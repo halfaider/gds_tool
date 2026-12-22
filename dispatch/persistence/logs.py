@@ -2,8 +2,19 @@
 
 from typing import Any
 
-from ...setup import F, db
+from ...setup import F, P, db
+from ..transport.http import (
+    mask_sensitive_headers,
+    mask_sensitive_text,
+    mask_sensitive_url,
+)
 from .models import ModelFPDispatchLog
+
+
+class DispatchLogPersistenceError(RuntimeError):
+    """외부 요청 이후 로그 저장 실패로 재실행이 중복 발송을 만들 수 있음을 알린다."""
+
+    external_request_may_have_succeeded = True
 
 
 def _build_dispatch_log(log_data: dict[str, Any]) -> ModelFPDispatchLog:
@@ -26,7 +37,7 @@ def _build_dispatch_log(log_data: dict[str, Any]) -> ModelFPDispatchLog:
     log_item.status = log_data.get('status')
     log_item.status_code = log_data.get('status_code')
     log_item.request_method = log_data.get('request_method')
-    log_item.request_url = log_data.get('request_url')
+    log_item.request_url = mask_sensitive_url(log_data.get('request_url'))
     if log_item.status == 'SUCCESS':
         # 성공 로그에는 요청·응답 상세를 저장하지 않는다.
         log_item.request_headers = None
@@ -34,10 +45,28 @@ def _build_dispatch_log(log_data: dict[str, Any]) -> ModelFPDispatchLog:
         log_item.response_data = None
     else:
         # 실패 로그는 원인 분석을 위해 요청·응답 상세를 보존한다.
-        log_item.request_headers = log_data.get('request_headers')
-        log_item.request_body = log_data.get('request_body')
-        log_item.response_data = log_data.get('response_data')
-    log_item.error_message = log_data.get('error_message')
+        request_headers = log_data.get('request_headers')
+        log_item.request_headers = (
+            mask_sensitive_headers(request_headers)
+            if isinstance(request_headers, dict)
+            else mask_sensitive_text(request_headers)
+            if request_headers is not None else None
+        )
+        request_body = log_data.get('request_body')
+        log_item.request_body = (
+            mask_sensitive_text(request_body)
+            if request_body is not None else None
+        )
+        response_data = log_data.get('response_data')
+        log_item.response_data = (
+            mask_sensitive_text(response_data)
+            if response_data is not None else None
+        )
+    error_message = log_data.get('error_message')
+    log_item.error_message = (
+        mask_sensitive_text(error_message)
+        if error_message is not None else None
+    )
     log_item.elapsed_ms = log_data.get('elapsed_ms')
     return log_item
 
@@ -53,7 +82,19 @@ def save_dispatch_log_in_transaction(log_data: dict[str, Any]) -> int:
 def save_dispatch_log(log_data: dict[str, Any]) -> int:
     """Destination 실행 결과를 이력 테이블에 저장하고 ID를 반환한다."""
     with F.app.app_context():
+        session = db.session
         log_item = _build_dispatch_log(log_data)
-        log_item.save()
-        log_id = log_item.id
+        try:
+            session.add(log_item)
+            session.flush()
+            log_id = int(log_item.id or 0)
+            if log_id <= 0:
+                raise RuntimeError('Dispatch 실행 로그 ID가 생성되지 않았습니다.')
+            session.commit()
+        except Exception as exc:
+            session.rollback()
+            P.logger.exception('Dispatch 실행 로그 저장 실패')
+            raise DispatchLogPersistenceError(
+                'Dispatch 실행 로그를 DB에 저장하지 못했습니다.'
+            ) from exc
     return log_id

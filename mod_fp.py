@@ -1,37 +1,38 @@
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from urllib.parse import urljoin
 from typing import Any
+from urllib.parse import urljoin
 
 from sqlalchemy.engine import make_url
 
-from .setup import *
-from .model import ModelFPItem
-from .mod_fp_dispatch import PageFPDispatch
-from .dispatch.core.dispatch import dispatch_event
+from .dispatch.core.ingress import dispatch_event
 from .dispatch.persistence.migrations import (
     cleanup_fp_migration_backups,
-    secure_fp_migration_backups,
     migrate_fp_v4_to_v5,
     migrate_fp_v5_to_v6,
     migrate_fp_v6_to_v7,
-    validate_fp_v7_schema,
+    migrate_fp_v7_to_v8,
+    secure_fp_migration_backups,
     vacuum_and_check_fp_database,
+    validate_fp_v8_schema,
 )
+from .mod_fp_dispatch import PageFPDispatch
+from .model import ModelFPItem
+from .setup import *
 
 
 class ModuleFP(PluginModuleBase):
 
     def __init__(self, P: Any) -> None:
         """GDS 변경사항 모듈과 Dispatch 관리 페이지를 초기화한다."""
-        super(ModuleFP, self).__init__(P, name='fp', first_menu='setting')
+        super().__init__(P, name='fp', first_menu='setting')
         self.db_default = {
-            f'{self.name}_db_version' : '7',
+            f'{self.name}_db_version' : '8',
             f'{self.name}_use_plexscan' : 'False',
             f'{self.name}_ignore_rule' : '',
             f'{self.name}_change_rule' : '',
-            f'fp_item_last_list_option' : '',
+            'fp_item_last_list_option': '',
             f'{self.name}_db_delete_day' : '30',
             f'{self.name}_db_auto_delete' : 'False',
             f'{self.name}_broadcast_path' : '/ROOT/GDRIVE/VIDEO',
@@ -154,7 +155,7 @@ class ModuleFP(PluginModuleBase):
         })
 
     def migration(self) -> None:
-        """FP DB를 v7으로 마이그레이션하고 실제 스키마를 검증한다."""
+        """FP DB를 v8으로 마이그레이션하고 실제 스키마를 검증한다."""
         self._migration_ready = False
         self._migration_error = 'GDS Tool FP DB 초기화가 완료되지 않았습니다.'
         try:
@@ -194,7 +195,7 @@ class ModuleFP(PluginModuleBase):
 
                 version_key = f'{self.name}_db_version'
                 current_version = str(P.ModelSetting.get(version_key) or '').strip()
-                supported_versions = {'1', '2', '3', '4', '5', '6', '7'}
+                supported_versions = {'1', '2', '3', '4', '5', '6', '7', '8'}
                 if current_version not in supported_versions:
                     raise RuntimeError(
                         f'지원하지 않는 GDS Tool FP DB 버전입니다: {current_version!r}'
@@ -243,9 +244,9 @@ class ModuleFP(PluginModuleBase):
                     current_version = '6'
                     version_changed = True
 
-                # v6 -> v7: 프로필 기반 Destination 구조와 실행 순서 스냅샷을 함께 적용한다.
-                # 실험용 v7 DB도 누락된 v7 스키마가 있으면 멱등적으로 보완한다.
-                if current_version in ('6', '7'):
+                # v6 -> v7: 프로필 기반 Destination 구조와 실행 순서 스냅샷을 적용한다.
+                # v7/v8 DB도 누락된 v7 구조가 있으면 멱등적으로 보완한다.
+                if current_version in ('6', '7', '8'):
                     for change in migrate_fp_v6_to_v7(db_path):
                         migration_changes.append(change)
                         P.logger.info('DB 마이그레이션: %s', change)
@@ -253,8 +254,18 @@ class ModuleFP(PluginModuleBase):
                         current_version = '7'
                         version_changed = True
 
-                # 저장된 버전과 무관하게 매 기동 시 v7 ORM 필수 스키마를 검증한다.
-                validate_fp_v7_schema(db_path)
+                # v7 -> v8: 실행 이력 조회에 필요한 복합 인덱스를 별도 단계로 추가한다.
+                if current_version in ('7', '8'):
+                    for change in migrate_fp_v7_to_v8(db_path):
+                        migration_changes.append(change)
+                        P.logger.info('DB 마이그레이션: %s', change)
+                    if current_version == '7':
+                        current_version = '8'
+                        version_changed = True
+
+                # v7->v8 마이그레이션이 쓰기 잠금 아래 v7 구조를 이미 검사했으므로
+                # 여기서는 최종 v8 인덱스만 다시 확인한다.
+                validate_fp_v8_schema(db_path, validate_base_schema=False)
                 if version_changed or migration_changes:
                     # 별도 SQLite 연결의 VACUUM을 위해 ORM 읽기 트랜잭션을 정리한다.
                     db.session.rollback()
@@ -287,7 +298,7 @@ class ModuleFP(PluginModuleBase):
 
             self._migration_ready = True
             self._migration_error = ''
-            P.logger.info('GDS Tool FP DB v7 마이그레이션 및 무결성 검사 완료')
+            P.logger.info('GDS Tool FP DB v8 마이그레이션 및 무결성 검사 완료')
         except Exception as error:
             self._migration_ready = False
             self._migration_error = str(error)

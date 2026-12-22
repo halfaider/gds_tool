@@ -1,14 +1,28 @@
-"""DB 기반 Destination 작업 큐의 등록, 선점 및 상태 전이."""
+"""DB 기반 Dispatch 작업의 등록과 선점을 관리한다."""
 
 from contextlib import nullcontext
 from datetime import datetime, timedelta
-from threading import Event
 from typing import Any
 
 from flask import has_app_context
 from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 
+from ...model import ModelFPItem
+from ...setup import F, P, db
+from ..config.presets import get_destination_presets
+from ..config.profile import resolve_destination_config
+from ..destinations.registry import get_dispatcher
+from ..domain.paths import get_folder_buffer_key
+from ..domain.plan import snapshot_destination_orders
+from ..domain.queue import DISPATCH_LEASE_SECONDS, DispatchQueuePolicy
+from ..domain.status import (
+    DEDICATED_QUEUE_STAGES,
+    DISCORD_QUEUE_RUNNING_STAGE,
+    DISPATCH_POST_COMMIT_PENDING_FAILURE,
+    RATE_LIMIT_EXECUTION_STAGE,
+)
+from ..persistence.logs import save_dispatch_log_in_transaction
 from ..persistence.models import (
     ModelFPDestination,
     ModelFPDispatchGroup,
@@ -17,27 +31,8 @@ from ..persistence.models import (
     ModelFPServerProfile,
 )
 from ..persistence.transaction import begin_write_transaction
-from ...model import ModelFPItem
-from ...setup import F, P, db
-from ..transport.http import (
-    format_dispatch_error,
-    mask_sensitive_text,
-    mask_sensitive_url,
-)
-from ..config.presets import get_destination_presets
-from ..config.profile import resolve_destination_config
-from .events import notify_dispatch_log_updated
-from ..persistence.logs import save_dispatch_log_in_transaction
-from ..destinations.registry import get_dispatcher
-from ..domain.paths import get_folder_buffer_key
-from ..domain.queue import DispatchQueuePolicy
-from ..domain.plan import snapshot_destination_orders
-from ..domain.status import (
-    DEDICATED_QUEUE_STAGES,
-    DISCORD_QUEUE_RUNNING_STAGE,
-    RATE_LIMIT_EXECUTION_STAGE,
-)
 from ..policies.rate_limit import RETRYABLE_STATUS_CODES, RETRYABLE_STATUSES
+from ..transport.http import format_dispatch_error, mask_sensitive_url
 from .buffer import (
     create_buffer_stage_state,
     get_active_buffer_settings,
@@ -46,11 +41,10 @@ from .buffer import (
     get_next_buffer_deadline,
     normalize_buffer_stage_state,
 )
+from .events import notify_dispatch_log_updated
+from .queue_lifecycle import run_dispatch_job_post_commit_hooks
 
-
-_DISPATCH_LEASE_SECONDS = 300
 _DISPATCH_MAX_WORKER_RECOVERIES = 5
-_DISPATCH_HEARTBEAT_INTERVAL = 30
 _DISPATCH_MAX_BATCH_SIZE = 50
 
 
@@ -121,106 +115,6 @@ def _get_dispatch_job_event_data_map(
                 _serialize_fp_item_event_data(item)
             )
     return event_data_by_job_id
-
-
-class DispatchDeferred(Exception):
-    """Destination 실행을 일정 시간 뒤 DB 대기열에서 재개하도록 요청한다."""
-
-    def __init__(
-        self,
-        wait_seconds: float,
-        destination_id: int,
-        stage: str,
-        action_attempts: int = 0,
-        reason: str | None = None,
-    ) -> None:
-        """지연 실행에 필요한 대기 시간과 재개 위치를 보관한다."""
-        super().__init__(reason or stage)
-        self.wait_seconds = max(0.2, float(wait_seconds or 0.2))
-        self.destination_id = int(destination_id)
-        self.stage = stage
-        self.action_attempts = max(0, int(action_attempts or 0))
-        self.reason = str(reason or stage)
-
-
-def set_dispatch_job_progress(
-    job_id: int | None,
-    worker_id: str | None,
-    destination_id: int | None,
-    stage: str,
-) -> None:
-    """현재 작업이 소유한 실행 동작과 내부 실행 상태를 갱신한다."""
-    if job_id is None or worker_id is None:
-        return
-    with F.app.app_context():
-        job = db.session.query(ModelFPDispatchJob).filter(
-            ModelFPDispatchJob.id == job_id,
-            ModelFPDispatchJob.status == 'RUNNING',
-            ModelFPDispatchJob.worker_id == worker_id,
-        ).first()
-        if job is None:
-            db.session.rollback()
-            raise RuntimeError(
-                f'Destination 작업 소유권을 잃어 내부 실행 상태를 갱신할 수 없습니다. job_id={job_id}'
-            )
-        if job.current_destination_id != destination_id:
-            job.action_attempts = 0
-        job.current_destination_id = destination_id
-        job.execution_stage = stage
-        job.updated_time = datetime.now()
-        fp_item_id = job.fp_item_id
-        db.session.commit()
-    notify_dispatch_log_updated(fp_item_id)
-
-
-def prepare_dispatch_buffer_plan_order_state(
-    jobs: list[dict[str, Any]],
-    worker_id: str,
-    order: int,
-) -> dict[str, str]:
-    """실행 계획 순서의 Batch·Debounce 기준 시각을 복원하거나 최초 생성한다."""
-    now = datetime.now()
-    order_key = str(int(order))
-    existing_states = [
-        normalize_buffer_stage_state(
-            (job.get('buffer_state') or {}).get(order_key),
-            job.get('created_time') or now,
-        )
-        for job in jobs
-        if (job.get('buffer_state') or {}).get(order_key)
-    ]
-    if existing_states:
-        batch_started = min(
-            datetime.fromisoformat(state['batch_started'])
-            for state in existing_states
-        )
-        debounce_updated = max(
-            datetime.fromisoformat(state['debounce_updated'])
-            for state in existing_states
-        )
-    else:
-        batch_started = now
-        debounce_updated = now
-    state = create_buffer_stage_state(batch_started, debounce_updated)
-
-    job_ids = [int(job['id']) for job in jobs]
-    with F.app.app_context():
-        rows = db.session.query(ModelFPDispatchJob).filter(
-            ModelFPDispatchJob.id.in_(job_ids),
-            ModelFPDispatchJob.status == 'RUNNING',
-            ModelFPDispatchJob.worker_id == worker_id,
-        ).all()
-        for row in rows:
-            buffer_state = dict(row.buffer_state or {})
-            buffer_state[order_key] = state
-            row.buffer_state = buffer_state
-        db.session.commit()
-
-    for job in jobs:
-        buffer_state = dict(job.get('buffer_state') or {})
-        buffer_state[order_key] = state
-        job['buffer_state'] = buffer_state
-    return state
 
 
 def record_dispatch_failure(
@@ -665,7 +559,7 @@ def _claim_dispatch_job_row(
             'last_error': (
                 '워커 비정상 종료로 최대 복구 시도 횟수를 초과했습니다.'
             ),
-            'execution_stage': 'FAILED',
+            'execution_stage': DISPATCH_POST_COMMIT_PENDING_FAILURE,
             'attempt_count': recovery_count,
             'current_destination_id': (
                 job.current_destination_id
@@ -696,7 +590,7 @@ def _claim_dispatch_job_row(
     updated = db.session.query(ModelFPDispatchJob).filter(*conditions).update({
         'status': 'RUNNING',
         'worker_id': worker_id,
-        'lease_until': now + timedelta(seconds=_DISPATCH_LEASE_SECONDS),
+        'lease_until': now + timedelta(seconds=DISPATCH_LEASE_SECONDS),
         'started_time': now,
         'updated_time': now,
         'attempt_count': recovery_count,
@@ -985,11 +879,19 @@ def claim_dispatch_job(
             return None
         if first_job_data is None:
             db.session.commit()
-            notify_dispatch_log_updated(job.fp_item_id)
+            try:
+                run_dispatch_job_post_commit_hooks(
+                    job.fp_item_id, int(job.id),
+                )
+            except Exception:
+                P.logger.exception(
+                    'Dispatch recovery-exhausted post-commit hooks failed: job=%s',
+                    job.id,
+                )
             return None
 
         job_data_list = [first_job_data]
-        recovery_failed_event_ids = []
+        recovery_failed_jobs = []
         for candidate, candidate_event_data in selected_jobs[1:]:
             candidate_data, candidate_changed = _claim_dispatch_job_row(
                 candidate,
@@ -1003,239 +905,31 @@ def claim_dispatch_job(
             if candidate_data is not None:
                 job_data_list.append(candidate_data)
             elif candidate_changed:
-                recovery_failed_event_ids.append(candidate.fp_item_id)
+                recovery_failed_jobs.append((int(candidate.id), candidate.fp_item_id))
 
         db.session.commit()
-        notify_dispatch_log_updated([
+        notification_scheduled = notify_dispatch_log_updated([
             *(
                 job_data.get('fp_item_id')
                 for job_data in job_data_list
             ),
-            *recovery_failed_event_ids,
-        ])
+            *(event_id for _job_id, event_id in recovery_failed_jobs),
+        ]) is not False
+        for failed_job_id, failed_event_id in recovery_failed_jobs:
+            try:
+                run_dispatch_job_post_commit_hooks(
+                    failed_event_id,
+                    failed_job_id,
+                    notification_scheduled=notification_scheduled,
+                )
+            except Exception:
+                P.logger.exception(
+                    'Dispatch batch recovery-exhausted post-commit hooks failed: '
+                    'job=%s',
+                    failed_job_id,
+                )
         job_data = dict(job_data_list[0])
         job_data['batch_jobs'] = job_data_list
         job_data['buffered'] = buffered
         job_data['collect_batch'] = collect_batch
         return job_data
-
-
-def _renew_dispatch_job_leases(
-    job_ids: list[int],
-    worker_id: str,
-) -> int:
-    """현재 작업자가 소유한 RUNNING 작업들의 lease를 한 번에 갱신한다."""
-    normalized_job_ids = sorted({int(job_id) for job_id in job_ids})
-    if not normalized_job_ids:
-        return 0
-
-    now = datetime.now()
-    with F.app.app_context():
-        try:
-            updated = db.session.query(ModelFPDispatchJob).filter(
-                ModelFPDispatchJob.id.in_(normalized_job_ids),
-                ModelFPDispatchJob.status == 'RUNNING',
-                ModelFPDispatchJob.worker_id == worker_id,
-            ).update({
-                'lease_until': now + timedelta(seconds=_DISPATCH_LEASE_SECONDS),
-                'updated_time': now,
-            }, synchronize_session=False)
-            db.session.commit()
-            return updated
-        except Exception:
-            db.session.rollback()
-            raise
-
-
-def _renew_dispatch_job_lease(job_id: int, worker_id: str) -> bool:
-    """작업 소유권을 확인하고 단일 작업의 lease 만료 시각을 연장한다."""
-    return _renew_dispatch_job_leases([job_id], worker_id) == 1
-
-
-def finish_dispatch_job(
-    job: dict[str, Any],
-    worker_id: str,
-    error: Exception | str | None = None,
-) -> None:
-    """최신 Destination 실행 이력을 반영해 작업을 성공 또는 실패로 종료한다."""
-    now = datetime.now()
-    with F.app.app_context():
-        job_record = db.session.query(ModelFPDispatchJob).filter(
-            ModelFPDispatchJob.id == job['id'],
-        ).first()
-        previous_execution_stage = (
-            job_record.execution_stage if job_record is not None else None
-        )
-        raw_destination_ids = (
-            job_record.destination_ids
-            if job_record is not None
-            else job.get('destination_ids') or []
-        )
-        expected_destination_ids = {
-            int(destination_id)
-            for destination_id in (raw_destination_ids or [])
-            if (
-                isinstance(destination_id, int)
-                and not isinstance(destination_id, bool)
-                and destination_id > 0
-            )
-        }
-
-        destination_failures = []
-        missing_destination_ids = []
-        if error is None:
-            latest_logs = {}
-            log_rows = db.session.query(
-                ModelFPDispatchLog.destination_id,
-                ModelFPDispatchLog.destination_name,
-                ModelFPDispatchLog.status,
-            ).filter(
-                ModelFPDispatchLog.job_id == job['id'],
-            ).order_by(ModelFPDispatchLog.id).all()
-            for row in log_rows:
-                latest_logs[row.destination_id] = row
-
-            destination_failures = [
-                row for row in latest_logs.values()
-                if row.status != 'SUCCESS'
-            ]
-            missing_destination_ids = sorted(
-                expected_destination_ids - set(latest_logs)
-            )
-
-        destination_error_parts = []
-        if destination_failures:
-            failure_details = ', '.join(
-                '%s (id=%s, status=%s)' % (
-                    row.destination_name or 'Destination',
-                    row.destination_id,
-                    row.status or 'ERROR',
-                )
-                for row in destination_failures
-            )
-            destination_error_parts.append(
-                f'Destination 실행 실패: {failure_details}'
-            )
-        if missing_destination_ids:
-            destination_error_parts.append(
-                'Destination 실행 결과 누락: '
-                + ', '.join(str(value) for value in missing_destination_ids)
-            )
-        destination_error = '; '.join(destination_error_parts) or None
-
-        failed = (
-            error is not None
-            or bool(destination_failures)
-            or bool(missing_destination_ids)
-        )
-        last_error = (
-            format_dispatch_error('ERROR', error)[:4000]
-            if error is not None
-            else destination_error[:4000]
-            if destination_error
-            else None
-        )
-        values = {
-            'updated_time': now,
-            'worker_id': None,
-            'lease_until': None,
-            'last_error': last_error,
-            'status': 'FAILED' if failed else 'SUCCESS',
-            'completed_time': now,
-            'execution_stage': 'FAILED' if failed else 'COMPLETED',
-        }
-        # 실제 실행 요청 단계에 진입하지 못한 실패는 특정 동작에 귀속하지 않는다.
-        # 다음 동작을 준비하는 중 실패했다면 이전 동작 ID를 남기지 않는다.
-        if not failed or previous_execution_stage != 'REQUESTING':
-            values.update({
-                'current_destination_id': None,
-                'action_attempts': 0,
-            })
-
-        updated = db.session.query(ModelFPDispatchJob).filter(
-            ModelFPDispatchJob.id == job['id'],
-            ModelFPDispatchJob.status == 'RUNNING',
-            ModelFPDispatchJob.worker_id == worker_id,
-        ).update(values, synchronize_session=False)
-        db.session.commit()
-
-    if updated:
-        notify_dispatch_log_updated(job.get('fp_item_id'))
-    if updated and job.get('fp_item_id') is not None:
-        ModelFPItem.cleanup_dispatch_history_for_missing_event(
-            job['fp_item_id'],
-        )
-
-
-def defer_dispatch_job(
-    job: dict[str, Any],
-    worker_id: str,
-    deferred: DispatchDeferred,
-) -> None:
-    """작업을 지연 상태로 돌리고 다음 실행 시각을 설정한다."""
-    now = datetime.now()
-    available_time = now + timedelta(seconds=deferred.wait_seconds)
-    with F.app.app_context():
-        updated = db.session.query(ModelFPDispatchJob).filter(
-            ModelFPDispatchJob.id == job['id'],
-            ModelFPDispatchJob.status == 'RUNNING',
-            ModelFPDispatchJob.worker_id == worker_id,
-        ).update({
-            'status': 'PENDING',
-            'worker_id': None,
-            'lease_until': None,
-            'available_time': available_time,
-            'completed_time': None,
-            'updated_time': now,
-            'current_destination_id': deferred.destination_id,
-            'execution_stage': deferred.stage,
-            'action_attempts': deferred.action_attempts,
-            'last_error': (
-                None
-                if deferred.stage == 'BUFFER_WAIT' or not deferred.reason
-                else mask_sensitive_text(deferred.reason)[:4000]
-            ),
-        }, synchronize_session=False)
-        db.session.commit()
-
-    if updated:
-        notify_dispatch_log_updated(job.get('fp_item_id'))
-    if updated and job.get('fp_item_id') is not None:
-        ModelFPItem.cleanup_dispatch_history_for_missing_event(
-            job['fp_item_id'],
-        )
-
-    if updated:
-        P.logger.debug(
-            'Deferred job=%s destination=%s stage=%s retry=%s wait=%.1fs',
-            job['id'], deferred.destination_id, deferred.stage,
-            deferred.action_attempts, deferred.wait_seconds,
-        )
-    else:
-        P.logger.warning(
-            'Could not defer job=%s; worker lease is no longer owned',
-            job['id'],
-        )
-
-
-def dispatch_jobs_heartbeat(
-    job_ids: list[int],
-    worker_id: str,
-    stop_event: Event,
-) -> None:
-    """배치 작업 실행 중 소유 중인 lease를 단일 트랜잭션으로 주기 갱신한다."""
-    normalized_job_ids = sorted({int(job_id) for job_id in job_ids})
-    if not normalized_job_ids:
-        return
-
-    while not stop_event.wait(_DISPATCH_HEARTBEAT_INTERVAL):
-        try:
-            # 일부 작업은 이미 종료·보류됐을 수 있으므로 부분 갱신은 정상이다.
-            # 갱신된 작업이 없으면 현재 소유 중인 RUNNING 작업도 없는 상태다.
-            if not _renew_dispatch_job_leases(normalized_job_ids, worker_id):
-                return
-        except Exception as exc:
-            P.logger.warning(
-                'Lease renewal failed for job_ids=%s: %s',
-                normalized_job_ids, exc,
-            )

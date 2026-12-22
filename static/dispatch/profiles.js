@@ -39,23 +39,53 @@ function render_preset_options(selectedPresetKey) {
   select.val(selected);
 }
 
+function fill_profile_request_fields(settings, preset) {
+  settings = settings || {};
+  preset = preset || {};
+  $('#destination_method').val(settings.method || preset.method || 'POST');
+  $('#destination_url_template').val(
+    settings.url_template || preset.url_template || ''
+  );
+  $('#destination_headers_template').val(
+    settings.headers_template || preset.headers_template || ''
+  );
+  $('#destination_params_template').val(
+    settings.params_template || preset.params_template || ''
+  );
+  $('#destination_body_type').val(
+    settings.body_type || preset.body_type || 'none'
+  );
+  $('#destination_body_template').val(
+    settings.body_template || preset.body_template || ''
+  );
+  $('#destination_verify_ssl').bootstrapToggle(
+    settings.verify_ssl !== undefined
+      ? (settings.verify_ssl !== false ? 'on' : 'off')
+      : (preset.verify_ssl !== false ? 'on' : 'off')
+  );
+  $('#profile_path_rules').val((
+    settings.path_rules || preset.path_rules || []
+  ).map(format_profile_path_rule).join('\n'));
+}
+
+function update_profile_body_template_fields(presetKey) {
+  var option = preset_options_cache.find(function(item) {
+    return item.preset_key === presetKey;
+  });
+  var supported = !option || option.supports_body_template !== false;
+  $('#destination_body_type_group, #destination_body_template_group').toggle(supported);
+  if (!supported) {
+    $('#destination_body_type').val('none');
+    $('#destination_body_template').val('');
+  }
+}
+
 function apply_profile_preset(presetKey) {
   var preset = presets_cache[presetKey] || {};
-  $('#destination_method').val(preset.method || 'POST');
-  $('#destination_url_template').val(preset.url_template || '');
-  $('#destination_headers_template').val(preset.headers_template || '');
-  $('#destination_params_template').val(preset.params_template || '');
-  $('#destination_body_type').val(preset.body_type || 'none');
-  $('#destination_body_template').val(preset.body_template || '');
-  $('#destination_verify_ssl').bootstrapToggle(
-    preset.verify_ssl !== false ? 'on' : 'off'
-  );
-  $('#profile_path_rules').val((preset.path_rules || []).map(
-    format_profile_path_rule,
-  ).join('\n'));
-
+  fill_profile_request_fields(preset, preset);
   var implementation = DispatchDestinations.resolve(presetKey);
   implementation.applyPreset(preset);
+  update_profile_body_template_fields(presetKey);
   implementation.updateFields();
 }
 
@@ -68,52 +98,25 @@ function open_profile_modal(profile) {
   $('#profile_description').val(profile.description || '');
   render_preset_options(presetKey);
 
-  $('#destination_method').val(profile.method || preset.method || 'POST');
-  $('#destination_url_template').val(
-    profile.url_template || preset.url_template || ''
-  );
-  $('#destination_headers_template').val(
-    profile.headers_template || preset.headers_template || ''
-  );
-  $('#destination_params_template').val(
-    profile.params_template || preset.params_template || ''
-  );
-  $('#destination_body_type').val(profile.body_type || preset.body_type || 'none');
-  $('#destination_body_template').val(
-    profile.body_template || preset.body_template || ''
-  );
-  $('#destination_verify_ssl').bootstrapToggle(
-    profile.verify_ssl !== false ? 'on' : 'off'
-  );
-  $('#profile_path_rules').val((
-    profile.path_rules || preset.path_rules || []
-  ).map(format_profile_path_rule).join('\n'));
-
   var serverConfig = profile.server_config || {};
   var requestSettings = serverConfig.request_settings || {};
-  if (Object.keys(requestSettings).length) {
-    $('#destination_headers_template').val(
-      requestSettings.headers_template || profile.headers_template || ''
-    );
-    $('#destination_params_template').val(
-      requestSettings.params_template || profile.params_template || ''
-    );
-    $('#destination_body_template').val(
-      requestSettings.body_template || profile.body_template || ''
-    );
-  }
   var connection = serverConfig.connection || {};
-  $('#destination_url_template').val(
-    connection.url || profile.url_template || preset.url_template || ''
-  );
+  var formSettings = Object.assign({}, preset, profile);
+  ['headers_template', 'params_template', 'body_template'].forEach(function(field) {
+    if (Object.prototype.hasOwnProperty.call(requestSettings, field)) {
+      formSettings[field] = requestSettings[field];
+    }
+  });
+  if (connection.url) formSettings.url_template = connection.url;
 
   var implementation = DispatchDestinations.resolve(presetKey);
   implementation.load(profile, preset);
   if (!profile.id) {
-    apply_profile_preset(presetKey);
-  } else {
-    implementation.updateFields();
+    implementation.applyPreset(preset);
   }
+  fill_profile_request_fields(formSettings, preset);
+  update_profile_body_template_fields(presetKey);
+  implementation.updateFields();
 
   $('#profileEditorTitle').text(profile.id ? '서버 프로필 수정' : '서버 프로필 추가');
   $('#profileModal').modal('show');
@@ -137,6 +140,8 @@ $('#destination_preset_key').on('change', function() {
 });
 
 $('#save_profile_btn').on('click', function() {
+  var button = $(this);
+  if (button.data('dispatchSubmitPending')) return;
   var presetKey = $('#destination_preset_key').val();
   var implementation = DispatchDestinations.resolve(presetKey);
   if (!implementation.validate()) return;
@@ -164,10 +169,19 @@ $('#save_profile_btn').on('click', function() {
     server_config: collect_profile_server_config(implementation.collect())
   };
 
-  globalSendCommandPage('profile_save', JSON.stringify(payload), null, null, function(ret) {
-    if (ret.ret === 'success') {
-      $('#profileModal').modal('hide');
-      load_destinations();
+  if (!dispatch_begin_submit(button)) return;
+  window.DispatchHistory.request('profile_save', [JSON.stringify(payload)], {
+    success: function(ret) {
+      if (ret.ret === 'success') {
+        $('#profileModal').modal('hide');
+        load_destinations();
+      }
+    },
+    error: function() {
+      dispatch_notify_request_error('서버 프로필 저장 요청에 실패했습니다.');
+    },
+    complete: function() {
+      dispatch_end_submit(button);
     }
   });
 });

@@ -3,7 +3,8 @@
 import time
 from typing import Any
 
-from ..base import BaseDispatcher
+from ...config.destination import get_destination_connection
+from ...domain.paths import get_path_module
 from ...transport.http import (
     format_dispatch_error,
     get_header_value,
@@ -11,15 +12,14 @@ from ...transport.http import (
     mask_sensitive_text,
     request_json,
 )
-from ...config.destination import get_destination_connection
-from ...domain.paths import get_path_module
-from ..request import prepare_step_request
+from ..base import BaseDispatcher
 from ..execution_log import (
     get_event_context,
     make_failure_log,
     make_request_log,
     update_request_log,
 )
+from ..request import prepare_step_request
 
 
 def _get_refresh_target(local_path: str, scan_mode: str) -> tuple[str, str]:

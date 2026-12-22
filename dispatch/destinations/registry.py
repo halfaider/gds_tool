@@ -4,15 +4,14 @@ from typing import Any
 
 from ..config.template import validate_path_rules
 from .base import BaseDispatcher
-from .config import get_destination_config
 from .bookoasis.dispatcher import BookOasisDispatcher
+from .config import get_destination_config
 from .discord.dispatcher import DiscordDispatcher
 from .http.dispatcher import HttpDispatcher
 from .kavita.dispatcher import KavitaDispatcher
 from .plex.dispatcher import PlexDispatcher
 from .rclone.dispatcher import RcloneDispatcher
 from .shyni.dispatcher import ShyniDispatcher
-
 
 DISPATCHER_REGISTRY: dict[str, type[BaseDispatcher]] = {
     'http': HttpDispatcher,
@@ -32,7 +31,7 @@ def validate_destination_preset(
     from .config import DESTINATION_CONFIG_REGISTRY
 
     if not isinstance(preset, dict):
-        raise ValueError('Destination 프리셋 설정은 객체여야 합니다.')
+        raise ValueError('Destination 프리셋 설정은 객체여야 합니다.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
     validate_path_rules(preset.get('path_rules'))
 
     dispatcher_type = str(preset.get('dispatcher_type') or 'http').strip().lower()

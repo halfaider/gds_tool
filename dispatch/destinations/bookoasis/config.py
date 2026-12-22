@@ -3,14 +3,14 @@
 import json
 import ntpath
 import posixpath
-from typing import Any
+from typing import Any, ClassVar
 
-from ..base_config import (
-    BaseDestinationConfig,
-    STANDARD_REQUEST_FIELDS,
-)
 from ...config.template import validate_dispatch_path
 from ...config.url import validate_destination_url
+from ..base_config import (
+    STANDARD_REQUEST_FIELDS,
+    BaseDestinationConfig,
+)
 
 
 def normalize_library_mappings(value: Any) -> list[dict[str, Any]]:
@@ -58,7 +58,7 @@ def normalize_library_mappings(value: Any) -> list[dict[str, Any]]:
         if raw_path is None or (isinstance(raw_path, str) and not raw_path.strip()):
             continue
         if not isinstance(raw_path, str):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - 외부 라이브러리 데이터 검증은 ValueError로 통일한다.
                 f'BookOasis 라이브러리 매핑 {index}번의 physical_path 형식이 올바르지 않습니다.'
             )
 
@@ -95,7 +95,7 @@ def normalize_library_mappings(value: Any) -> list[dict[str, Any]]:
         path_root = posixpath.normpath(normalized_path)
         if path_root in ('', '/', '.') or (
             ntpath.splitdrive(physical_path)
-            and ntpath.normpath(physical_path).rstrip('\\\\/') == ntpath.splitdrive(physical_path)[0]
+            and ntpath.normpath(physical_path).rstrip('\\/') == ntpath.splitdrive(physical_path)[0]
         ):
             raise ValueError(
                 'BookOasis 라이브러리 경로를 파일 시스템 루트로 지정할 수 없습니다.'
@@ -137,8 +137,9 @@ class BookOasisConfig(BaseDestinationConfig):
     operations = ({'value': 'scan', 'label': '라이브러리 스캔'},)
     default_operation = 'scan'
     uses_http_templates = False
-    supports_buffering = True
-    request_steps = {'scan': STANDARD_REQUEST_FIELDS}
+    request_steps: ClassVar[dict[str, frozenset[str]]] = {
+        'scan': STANDARD_REQUEST_FIELDS,
+    }
 
     def normalize_connection(
         self,

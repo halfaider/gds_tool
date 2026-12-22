@@ -1,24 +1,32 @@
 """Discord Dispatch 전용 Rate Limit 정책."""
 
+import hashlib
 import json
+import time
 from typing import Any
 
 from ....setup import P
 from ...cache import get_dispatch_cache
-from ..base import BaseDispatcher
-from ..execution import execute_http_request
-from ...transport.http import format_dispatch_error, parse_float
 from ...config.template import TemplateRenderer
 from ...domain.queue import DispatchQueuePolicy
-from ...domain.status import DISCORD_QUEUE_STAGE, DISCORD_QUEUE_RUNNING_STAGE
+from ...domain.status import DISCORD_QUEUE_RUNNING_STAGE, DISCORD_QUEUE_STAGE
 from ...policies.rate_limit import (
     RETRYABLE_STATUS_CODES,
+    apply_destination_rate_limit,
     calculate_exponential_backoff,
     get_cache_cooldown_remaining,
     get_destination_cooldown_remaining,
     set_cache_cooldown,
-    apply_destination_rate_limit,
 )
+from ...transport.http import (
+    format_dispatch_error,
+    get_dispatch_deadline_remaining,
+    mask_sensitive_url,
+    parse_float,
+)
+from ...utils import format_dispatch_log_context
+from ..base import BaseDispatcher
+from ..execution import execute_http_request
 
 
 def _render_discord_request(
@@ -62,7 +70,7 @@ def dispatch_discord_batch(
             raise ValueError('Discord 배치 Dispatch은 JSON Body 형식이어야 합니다.')
         payload = json.loads(rendered['body'] or '{}')
         if not isinstance(payload, dict) or not isinstance(payload.get('embeds'), list):
-            raise ValueError('Discord 배치 Body에는 embeds 배열이 필요합니다.')
+            raise ValueError('Discord 배치 Body에는 embeds 배열이 필요합니다.')  # noqa: TRY004 - 렌더링된 요청 데이터 검증은 ValueError로 통일한다.
         rendered_events.append((event, rendered, payload))
 
     first_rendered = rendered_events[0][1]
@@ -98,23 +106,67 @@ def dispatch_discord_batch(
                 'Discord 배치 이벤트의 embeds 이외 Body 항목은 모두 같아야 합니다.'
             )
 
-    embed_entries = []
-    for index, (event, _, payload) in enumerate(rendered_events):
-        for embed in payload['embeds']:
-            embed_entries.append((index, embed))
-    if not embed_entries:
+    if not any(payload['embeds'] for _, _, payload in rendered_events):
         raise ValueError('Discord 배치에 전송할 embed가 없습니다.')
+
+    embed_entries = []
+    fingerprints = []
+    for index, (event, _, payload) in enumerate(rendered_events):
+        fingerprint_data = {
+            'request': request_signature,
+            'payload': payload,
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                fingerprint_data, ensure_ascii=False, sort_keys=True,
+                separators=(',', ':'),
+            ).encode('utf-8')
+        ).hexdigest()
+        fingerprints.append(fingerprint)
+        progress_key = f'{int(destination_dict.get("id") or 0)}:{fingerprint}'
+        progress_map = next((
+            value.get('discord_embed_progress') or {}
+            for value in (event.get('_dispatch_buffer_state') or {}).values()
+            if isinstance(value, dict) and value.get('_dispatch_internal') is True
+        ), {})
+        progress = progress_map.get(progress_key) or []
+        already_sent = {
+            int(value) for value in progress
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        }
+        for embed_index, embed in enumerate(payload['embeds']):
+            if embed_index not in already_sent:
+                embed_entries.append((index, embed_index, embed))
+    if not embed_entries:
+        return [{
+            'status': 'SUCCESS',
+            'status_code': 204,
+            'request_method': 'POST',
+            'request_url': mask_sensitive_url(first_rendered['url']),
+            'request_headers': '{}',
+            'request_body': '',
+            'response_data': '',
+            'error_message': '',
+            'elapsed_ms': 0,
+        } for _ in events]
 
     base_payload = dict(rendered_events[0][2])
     results: list[dict[str, Any] | None] = [None] * len(events)
     first_event = events[0]
     first_item = first_event.get('item_data') or {}
     first_raw = first_event.get('raw_data') or {}
+    template_batch_events = [
+        {
+            'item_data': event.get('item_data') or {},
+            'raw_data': event.get('raw_data') or {},
+        }
+        for event in events
+    ]
 
     for offset in range(0, len(embed_entries), 10):
         chunk = embed_entries[offset:offset + 10]
         payload = dict(base_payload)
-        payload['embeds'] = [embed for _, embed in chunk]
+        payload['embeds'] = [embed for _, _, embed in chunk]
         chunk_rendered = dict(first_rendered)
         chunk_rendered['body'] = json.dumps(payload, ensure_ascii=False)
         log_data = execute_http_request(
@@ -124,21 +176,111 @@ def dispatch_discord_batch(
             default_timeout=default_timeout,
             rendered_request=chunk_rendered,
             request_step='send',
-            batch_events=events,
+            batch_events=template_batch_events,
         )
-        if log_data.get('status') != 'SUCCESS' or log_data.get('rate_limited'):
-            # 실패한 청크 이후 요청은 중단하고, 남은 이벤트도 같은 실패로 처리한다.
-            # 여러 청크에 걸친 이벤트는 어느 한 청크라도 실패하면 최종 실패여야 한다.
-            failed_indices = {
-                event_index for event_index, _ in embed_entries[offset:]
-            }
+        request_succeeded = (
+            log_data.get('status') == 'SUCCESS'
+            and not log_data.get('rate_limited')
+        )
+        affected_indices: dict[int, list[int]] = {}
+        if request_succeeded:
+            for event_index, embed_index, _ in chunk:
+                affected_indices.setdefault(event_index, []).append(embed_index)
+            for event_index, sent_indices in affected_indices.items():
+                event = rendered_events[event_index][0]
+                save_progress = event.get('_save_embed_progress')
+                if callable(save_progress):
+                    save_progress(fingerprints[event_index], sent_indices)
+                results[event_index] = dict(log_data)
+
+        rate_limit_error = None
+        try:
+            apply_discord_rate_limit(
+                int(destination_dict.get('id') or 0) or None,
+                log_data,
+            )
+        except Exception as exc:
+            rate_limit_error = exc
+            P.logger.exception(
+                'Discord chunk rate-limit update failed: %s chunk=%s',
+                format_dispatch_log_context(destination_dict), offset // 10 + 1,
+            )
+
+        if not request_succeeded:
+            # 실패 청크에 포함된 이벤트만 실패 처리한다. 이후 청크의 이벤트는
+            # 요청을 받지 않았으므로 NETWORK_ERROR로 반환해 별도 재시도한다.
+            failed_indices = {event_index for event_index, _, _ in chunk}
+            unattempted_indices = {
+                event_index
+                for event_index, _, _ in embed_entries[offset + len(chunk):]
+            } - failed_indices
             for event_index in failed_indices:
                 results[event_index] = dict(log_data)
+            for event_index in unattempted_indices:
+                results[event_index] = {
+                    **log_data,
+                    'status': 'NETWORK_ERROR',
+                    'status_code': None,
+                    'request_body': '',
+                    'response_data': '',
+                    'error_message': (
+                        '앞선 Discord 배치 요청이 실패하여 이 이벤트는 전송되지 않았습니다.'
+                    ),
+                    'elapsed_ms': 0,
+                }
             break
 
-        affected_indices = {event_index for event_index, _ in chunk}
-        for event_index in affected_indices:
-            results[event_index] = dict(log_data)
+        if offset + len(chunk) < len(embed_entries):
+            if rate_limit_error is not None:
+                wait_seconds = 0.0
+            else:
+                wait_seconds = get_discord_wait_seconds(
+                    int(destination_dict.get('id') or 0) or None,
+                )
+            if rate_limit_error is not None:
+                unattempted_indices = {
+                    event_index
+                    for event_index, _, _ in embed_entries[offset + len(chunk):]
+                }
+                for event_index in unattempted_indices:
+                    results[event_index] = {
+                        'status': 'NETWORK_ERROR',
+                        'status_code': None,
+                        'request_method': 'POST',
+                        'request_url': mask_sensitive_url(first_rendered['url']),
+                        'request_headers': '{}',
+                        'request_body': '',
+                        'response_data': '',
+                        'error_message': 'Discord Rate Limit 상태를 갱신하지 못해 후속 청크를 전송하지 않았습니다.',
+                        'elapsed_ms': 0,
+                    }
+                break
+            if wait_seconds > 0:
+                remaining_deadline = get_dispatch_deadline_remaining()
+                if (
+                    remaining_deadline is not None
+                    and wait_seconds >= remaining_deadline
+                ):
+                    unattempted_indices = {
+                        event_index
+                        for event_index, _, _ in embed_entries[offset + len(chunk):]
+                    }
+                    for event_index in unattempted_indices:
+                        results[event_index] = {
+                            'status': 'TIMEOUT',
+                            'status_code': None,
+                            'request_method': 'POST',
+                            'request_url': mask_sensitive_url(first_rendered['url']),
+                            'request_headers': '{}',
+                            'request_body': '',
+                            'response_data': '',
+                            'error_message': (
+                                'Discord Rate Limit 대기 시간이 Destination 전체 실행 제한 시간을 초과합니다.'
+                            ),
+                            'elapsed_ms': 0,
+                        }
+                    break
+                time.sleep(wait_seconds)
 
     return [
         result or {
@@ -248,7 +390,6 @@ class DiscordDispatcher(BaseDispatcher):
         running_stage=DISCORD_QUEUE_RUNNING_STAGE,
         max_batch_size=10,
     )
-    worker_queue_wait_seconds = 0.2
     worker_queue_reason = 'Discord 공용 큐로 작업 전달'
     worker_count = 1
     uses_configured_rate_limit = False
@@ -302,9 +443,12 @@ class DiscordDispatcher(BaseDispatcher):
             log_data['retry_after'] = wait_seconds
             log_data['retry_after_source'] = 'exponential_backoff'
             P.logger.debug(
-                'Discord retry delay fallback selected: source=exponential_backoff '
-                'retry_count=%s wait=%.3fs',
-                retry_count, wait_seconds,
+                'Discord retry delay fallback selected: %s '
+                'source=exponential_backoff retry_count=%s wait=%.3fs',
+                log_data.get('_dispatch_log_context')
+                or f'destination_id={destination_id}',
+                retry_count,
+                wait_seconds,
             )
         apply_discord_rate_limit(destination_id, log_data)
 

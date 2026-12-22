@@ -6,27 +6,31 @@ from typing import Any
 
 from sqlalchemy import desc, or_
 
-from ...persistence.models import ModelFPDispatchJob, ModelFPDispatchLog
 from ....setup import F, P, db
 from ...destinations.discord.dispatcher import (
     DiscordDispatcher,
     get_discord_global_wait_seconds,
 )
 from ...domain.status import DISCORD_QUEUE_STAGE
-from ..runner import run_buffered_dispatch_batch, run_single_dispatch
-from ..settings import get_dispatch_max_retries
+from ...persistence.models import ModelFPDispatchJob, ModelFPDispatchLog
+from ...persistence.transaction import is_transient_database_error
 from ...policies.rate_limit import (
     RETRYABLE_STATUS_CODES,
     RETRYABLE_STATUSES,
     is_retryable_response,
 )
-from ..queue import (
+from ..queue import claim_dispatch_job
+from ..queue_lifecycle import (
     DispatchDeferred,
-    claim_dispatch_job,
+    DispatchLeaseOwnershipError,
     defer_dispatch_job,
-    finish_dispatch_job,
     dispatch_jobs_heartbeat,
+    finalize_dispatch_job_safely,
+    release_dispatch_job_after_ownership_loss,
+    retry_dispatch_jobs_after_database_error,
 )
+from ..runner import run_buffered_dispatch_batch, run_single_dispatch
+from ..settings import get_dispatch_max_retries
 
 
 def _resume_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> bool:
@@ -82,11 +86,19 @@ def _resume_discord_jobs(
 ) -> None:
     """완료한 Discord 동작의 작업을 일반 그룹 실행으로 돌려보낸다."""
     for batch_job in jobs:
-        if not _resume_discord_dispatch_job(batch_job, worker_id):
-            P.logger.warning(
-                'Could not resume Discord job=%s; worker lease is no longer owned',
-                batch_job['id'],
-            )
+        job_id = int(batch_job['id'])
+        try:
+            with F.app.app_context():
+                db.session.rollback()
+            if not _resume_discord_dispatch_job(batch_job, worker_id):
+                P.logger.warning(
+                    'Could not resume Discord job=%s; worker lease is no longer owned',
+                    job_id,
+                )
+        except Exception:
+            with F.app.app_context():
+                db.session.rollback()
+            P.logger.exception('Failed to resume Discord job=%s', job_id)
 
 
 def _finish_discord_jobs(
@@ -95,12 +107,7 @@ def _finish_discord_jobs(
 ) -> None:
     """Discord 재시도가 종료된 작업을 최신 이력 기준으로 확정한다."""
     for batch_job in jobs:
-        try:
-            finish_dispatch_job(batch_job, worker_id, error=error)
-        except Exception:
-            P.logger.exception(
-                'Failed to finalize Discord job=%s', batch_job['id'],
-            )
+        finalize_dispatch_job_safely(batch_job, worker_id, error=error)
 
 
 def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
@@ -151,6 +158,7 @@ def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
 
         deferred = None
         execution_error = None
+        ownership_error = None
         if active_jobs:
             try:
                 if job.get('buffered'):
@@ -185,14 +193,22 @@ def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
                     )
             except DispatchDeferred as exc:
                 deferred = exc
+            except DispatchLeaseOwnershipError as exc:
+                ownership_error = exc
             except Exception as exc:
+                if is_transient_database_error(exc):
+                    raise
                 execution_error = exc
                 P.logger.exception(
                     'Discord batch job failed: jobs="%s"',
                     ' '.join(str(item['id']) for item in active_jobs),
                 )
 
-        if deferred is None and execution_error is None:
+        if (
+            deferred is None
+            and execution_error is None
+            and ownership_error is None
+        ):
             # 마지막 허용 요청도 실패했을 수 있으므로 실행 직후 누적 횟수를 다시 확인한다.
             for batch_job in active_jobs:
                 last_log, transient_count = _get_discord_dispatch_action_state(
@@ -223,10 +239,41 @@ def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
             )
             for batch_job in active_jobs:
                 try:
+                    with F.app.app_context():
+                        db.session.rollback()
                     defer_dispatch_job(batch_job, worker_id, discord_deferred)
                 except Exception:
+                    with F.app.app_context():
+                        db.session.rollback()
                     P.logger.exception(
                         'Failed to defer Discord job=%s', batch_job['id'],
+                    )
+        elif ownership_error is not None:
+            lost_job_ids = set(ownership_error.job_ids)
+            P.logger.warning(
+                'Discord batch lost lease ownership: lost_job_ids=%s worker=%s',
+                sorted(lost_job_ids), worker_id,
+            )
+            # 실행 전 Lease 확인에서 실패했으므로 active_jobs의 외부 요청은
+            # 아직 시작되지 않았다. 잃은 Job은 건드리지 않고 현재 소유 중인
+            # 형제 Job만 일반 큐에서 재선점할 수 있도록 되돌린다.
+            for batch_job in active_jobs:
+                job_id = int(batch_job['id'])
+                if job_id in lost_job_ids:
+                    continue
+                try:
+                    with F.app.app_context():
+                        db.session.rollback()
+                    release_dispatch_job_after_ownership_loss(
+                        batch_job, worker_id,
+                    )
+                except Exception:
+                    with F.app.app_context():
+                        db.session.rollback()
+                    P.logger.exception(
+                        'Failed to release Discord job after lease ownership loss: '
+                        'job=%s',
+                        job_id,
                     )
         elif execution_error is not None:
             _finish_discord_jobs(active_jobs, worker_id, error=execution_error)
@@ -235,6 +282,25 @@ def _execute_discord_dispatch_job(job: dict[str, Any], worker_id: str) -> None:
             'Discord batch job failed: jobs="%s"',
             ' '.join(str(item['id']) for item in batch_jobs),
         )
+        if is_transient_database_error(exc):
+            with F.app.app_context():
+                db.session.rollback()
+            try:
+                retry_dispatch_jobs_after_database_error(
+                    batch_jobs,
+                    worker_id,
+                    pending_stage=DISCORD_QUEUE_STAGE,
+                    preserve_destination=True,
+                    error=exc,
+                )
+            except Exception:
+                with F.app.app_context():
+                    db.session.rollback()
+                P.logger.exception(
+                    'Could not requeue Discord jobs after database failure: jobs=%s',
+                    [int(item['id']) for item in batch_jobs],
+                )
+            return
         # 앞선 일부 작업이 이미 종료·재개되었더라도 소유권 조건으로 중복 갱신되지 않는다.
         _finish_discord_jobs(batch_jobs, worker_id, error=exc)
     finally:

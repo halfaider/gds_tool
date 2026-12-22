@@ -2,7 +2,6 @@
 
 import json
 import ntpath
-import posixpath
 from typing import Any
 from urllib.parse import quote, quote_plus
 
@@ -60,12 +59,12 @@ def validate_path_rules(
     normalized_rules = []
     for rule in path_rules:
         if not isinstance(rule, dict):
-            raise ValueError('경로 치환 규칙 형식이 올바르지 않습니다.')
+            raise ValueError('경로 치환 규칙 형식이 올바르지 않습니다.')  # noqa: TRY004 - 경로 검증 오류는 ValueError로 통일한다.
         source = rule.get('from', '')
         target = rule.get('to', '')
 
         if not isinstance(source, str) or not isinstance(target, str):
-            raise ValueError('경로 치환 규칙은 문자열 경로만 사용할 수 있습니다.')
+            raise ValueError('경로 치환 규칙은 문자열 경로만 사용할 수 있습니다.')  # noqa: TRY004 - 경로 검증 오류는 ValueError로 통일한다.
         source = source.strip()
         target = target.strip()
         if not source:
@@ -136,7 +135,7 @@ class TemplateRenderer:
                 ret = suffix
             else:
                 separator = '\\' if '\\' in dst and '/' not in dst else '/'
-                base = dst.rstrip('/\\\\')
+                base = dst.rstrip('/\\')
                 if not base:
                     ret = separator + suffix.lstrip('/').replace('/', separator)
                 else:

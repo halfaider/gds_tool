@@ -4,6 +4,8 @@
 var dispatch_inject_state_loaded = false;
 var dispatch_inject_state_loading = false;
 var dispatch_inject_state_callbacks = [];
+var dispatch_destination_test_in_progress = false;
+var dispatch_inject_in_progress = false;
 
 function load_dispatch_inject_state(callback) {
   if (dispatch_inject_state_loaded) {
@@ -16,22 +18,32 @@ function load_dispatch_inject_state(callback) {
   if (dispatch_inject_state_loading) return;
 
   dispatch_inject_state_loading = true;
-  globalSendCommandPage('dispatch_inject_state', 'get', null, null, function(ret) {
-    dispatch_inject_state_loading = false;
-    if (ret.ret === 'success') {
-      apply_inject_state(ret.state);
-      dispatch_inject_state_loaded = true;
+  var requestFailed = false;
+  window.DispatchHistory.request('dispatch_inject_state', ['get'], {
+    success: function(ret) {
+      if (ret.ret === 'success') {
+        apply_inject_state(ret.state);
+        dispatch_inject_state_loaded = true;
+      }
+    },
+    error: function() {
+      requestFailed = true;
+    },
+    complete: function() {
+      dispatch_inject_state_loading = false;
+      var callbacks = dispatch_inject_state_callbacks;
+      dispatch_inject_state_callbacks = [];
+      if (requestFailed && !callbacks.length) {
+        dispatch_notify_request_error('기존 테스트 데이터를 불러오지 못했습니다.');
+      }
+      callbacks.forEach(function(complete) {
+        complete(dispatch_inject_state_loaded);
+      });
     }
-
-    var callbacks = dispatch_inject_state_callbacks;
-    dispatch_inject_state_callbacks = [];
-    callbacks.forEach(function(complete) {
-      complete(dispatch_inject_state_loaded);
-    });
   });
 }
 
-function run_destination_test(destinationId) {
+function run_destination_test(destinationId, button) {
   var destination = destinations_cache.find(function(item) {
     return String(item.id) === String(destinationId);
   });
@@ -76,31 +88,51 @@ function run_destination_test(destinationId) {
   var sampleInfo = '테스트 데이터: ' + payload.sample.mode + ' / ' +
     payload.sample.scan_mode + '\n' + payload.sample.gds_path;
 
+  var confirmed = false;
   open_action_confirm(
     '배포 테스트 확인',
     '샘플 데이터를 사용해 이 실행 동작을 테스트하시겠습니까?',
     target + '\n' + sampleInfo,
     testInfo.note,
     function() {
-      globalSendCommandPage('dispatch_test_single', JSON.stringify(payload), null, null, function(ret) {
-        showModal(ret.data || ret, '단건 배포 테스트 결과');
-        window.DispatchHistory.loadLogs(1);
+      confirmed = true;
+      window.DispatchHistory.request('dispatch_test_single', [JSON.stringify(payload)], {
+        success: function(ret) {
+          showModal(ret.data || ret, '단건 배포 테스트 결과');
+          window.DispatchHistory.loadLogs(1);
+        },
+        error: function() {
+          dispatch_notify_request_error('단건 배포 테스트 요청에 실패했습니다.');
+        },
+        complete: function() {
+          dispatch_destination_test_in_progress = false;
+          dispatch_end_submit(button);
+        }
       });
     }
   );
+  $('#confirm_modal').one('hidden.bs.modal.dispatchTestSubmit', function() {
+    if (!confirmed) {
+      dispatch_destination_test_in_progress = false;
+      dispatch_end_submit(button);
+    }
+  });
 }
 
 $('body').on('click', '.destination-test-btn', function() {
+  if (dispatch_destination_test_in_progress) return;
   var destinationId = $(this).data('id');
   var button = $(this);
-  button.prop('disabled', true);
+  if (!dispatch_begin_submit(button)) return;
+  dispatch_destination_test_in_progress = true;
   load_dispatch_inject_state(function(loaded) {
-    button.prop('disabled', false);
     if (!loaded) {
+      dispatch_destination_test_in_progress = false;
+      dispatch_end_submit(button);
       notify('기존 테스트 데이터를 불러오지 못했습니다. 다시 시도해 주세요.', 'warning');
       return;
     }
-    run_destination_test(destinationId);
+    run_destination_test(destinationId, button);
   });
 });
 
@@ -152,7 +184,10 @@ $(document).ready(function() {
   load_dispatch_inject_state();
 });
 
-function run_inject(dryRun) {
+function run_inject(dryRun, button) {
+  if (dispatch_inject_in_progress || !dispatch_begin_submit(button)) return;
+  dispatch_inject_in_progress = true;
+  $('#run_dry_inject_btn, #run_live_inject_btn').prop('disabled', true);
   var isRaw = $('#tab-raw-link').hasClass('active');
   var formState = get_inject_form_state();
   var saveItem = $('#inj_save_item').is(':checked');
@@ -175,11 +210,21 @@ function run_inject(dryRun) {
     payload.user = formState.user;
     payload.is_folder = formState.is_folder;
   }
-  globalSendCommandPage('dispatch_inject', JSON.stringify(payload), null, null, function(ret) {
-    $('#inject_result_box').show().text(JSON.stringify(ret, null, 2));
-    if (!dryRun) setTimeout(function() { window.DispatchHistory.loadLogs(1); }, 800);
+  window.DispatchHistory.request('dispatch_inject', [JSON.stringify(payload)], {
+    success: function(ret) {
+      $('#inject_result_box').show().text(JSON.stringify(ret, null, 2));
+      if (!dryRun) setTimeout(function() { window.DispatchHistory.loadLogs(1); }, 800);
+    },
+    error: function() {
+      dispatch_notify_request_error('수동 주입 요청에 실패했습니다.');
+    },
+    complete: function() {
+      dispatch_inject_in_progress = false;
+      dispatch_end_submit(button);
+      $('#run_dry_inject_btn, #run_live_inject_btn').prop('disabled', false);
+    }
   });
 }
 
-$('#run_dry_inject_btn').on('click', function(){ run_inject(true); });
-$('#run_live_inject_btn').on('click', function(){ run_inject(false); });
+$('#run_dry_inject_btn').on('click', function(){ run_inject(true, $(this)); });
+$('#run_live_inject_btn').on('click', function(){ run_inject(false, $(this)); });

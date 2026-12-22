@@ -1,7 +1,7 @@
 """Dispatch 전역 실행 설정을 조회한다."""
 
-from ..policies.rate_limit import get_max_retries
 from ...setup import P
+from ..policies.rate_limit import get_max_retries
 
 
 def get_default_timeout() -> int:

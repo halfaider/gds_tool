@@ -80,14 +80,44 @@
 
     refreshState.updateInProgress = true;
     updateStatus();
-    history.refreshLogs(updatedIds, newItemIds, function(addedCount) {
-      refreshState.updateInProgress = false;
-      if (addedCount > 0) {
-        notify('새 GDS 변경 항목 ' + addedCount + '건이 추가되었습니다.', 'info');
+    var completed = false;
+    var complete = function(addedCount) {
+      if (completed) return;
+      completed = true;
+      try {
+        if (addedCount > 0) {
+          notify('새 GDS 변경 항목 ' + addedCount + '건이 추가되었습니다.', 'info');
+        }
+      } catch (error) {
+        if (window.console && typeof window.console.error === 'function') {
+          window.console.error('Dispatch 실시간 알림 처리 실패:', error);
+        }
+      } finally {
+        refreshState.updateInProgress = false;
+        try {
+          updateStatus();
+        } catch (error) {
+          if (window.console && typeof window.console.error === 'function') {
+            window.console.error('Dispatch 실시간 상태 갱신 실패:', error);
+          }
+        }
+        try {
+          schedule();
+        } catch (error) {
+          if (window.console && typeof window.console.error === 'function') {
+            window.console.error('Dispatch 실시간 갱신 예약 실패:', error);
+          }
+        }
       }
-      updateStatus();
-      schedule();
-    });
+    };
+    try {
+      history.refreshLogs(updatedIds, newItemIds, complete);
+    } catch (error) {
+      if (window.console && typeof window.console.error === 'function') {
+        window.console.error('Dispatch 실시간 목록 갱신 실패:', error);
+      }
+      complete(0);
+    }
   }
 
   function schedule() {

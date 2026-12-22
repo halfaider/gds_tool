@@ -7,11 +7,10 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from ..domain.hosts import (
     METADATA_HOSTS,
     check_address_allowed,
-    ensure_destination_host_allowed,
     is_noncanonical_numeric_host,
 )
 
-__all__ = ['ensure_destination_host_allowed', 'validate_destination_url']
+__all__ = ['validate_destination_url']
 
 
 def validate_destination_url(value: Any) -> str:

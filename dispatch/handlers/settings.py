@@ -4,34 +4,39 @@ import re
 from datetime import datetime
 from typing import Any
 
-from ..config.conditions import ConditionEvaluator
+from ...setup import F, db
+from ..config.conditions import ConditionEvaluator, is_safe_regex_pattern
+from ..config.destination import (
+    normalize_buffer_settings,
+    normalize_destination_path_rules,
+    normalize_preset_key,
+)
+from ..config.presets import get_destination_presets
+from ..destinations.config import get_destination_config
 from ..persistence.models import (
     ModelFPDestination,
     ModelFPDispatchGroup,
     ModelFPDispatchJob,
     ModelFPServerProfile,
 )
-from ...setup import F, db
 from ..persistence.transaction import write_transaction_scope
-from ..config.destination import (
-    normalize_buffer_settings,
-    normalize_destination_path_rules,
-    normalize_preset_key,
-)
-from ..destinations.config import get_destination_config
-from ..config.presets import get_destination_presets
 from ..transport.http import (
     restore_sanitized_server_config,
     restore_sensitive_template,
     restore_sensitive_url,
 )
-from .payload import parse_json_object
+from .payload import (
+    parse_boolean,
+    parse_integer,
+    parse_json_object,
+    parse_positive_integer_id_list,
+)
 
 
 def _parse_destination_order_value(value: Any) -> int:
     """Destination 실행 순서 값을 제한된 정수로 검증한다."""
     if isinstance(value, bool):
-        raise ValueError('실행 순서는 0 이상의 정수여야 합니다.')
+        raise ValueError('실행 순서는 0 이상의 정수여야 합니다.')  # noqa: TRY004 - API 입력 검증 오류는 ValueError로 통일한다.
     try:
         order = int(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -50,17 +55,17 @@ def _normalize_destination_order_entries(
 ) -> dict[int, int]:
     """그룹 저장 요청의 Destination ID와 실행 순서 목록을 검증한다."""
     if not isinstance(raw_entries, list):
-        raise ValueError('배포 실행 순서 데이터가 올바르지 않습니다.')
+        raise ValueError('배포 실행 순서 데이터가 올바르지 않습니다.')  # noqa: TRY004 - API 입력 검증 오류는 ValueError로 통일한다.
     if len(raw_entries) > 100:
         raise ValueError('그룹당 실행 동작은 최대 100개까지 등록할 수 있습니다.')
 
     normalized = {}
     for entry in raw_entries:
         if not isinstance(entry, dict):
-            raise ValueError('배포 실행 순서 데이터가 올바르지 않습니다.')
+            raise ValueError('배포 실행 순서 데이터가 올바르지 않습니다.')  # noqa: TRY004 - API 입력 검증 오류는 ValueError로 통일한다.
         raw_id = entry.get('id')
         if isinstance(raw_id, bool):
-            raise ValueError('실행 계획의 동작 ID가 올바르지 않습니다.')
+            raise ValueError('실행 계획의 동작 ID가 올바르지 않습니다.')  # noqa: TRY004 - API 입력 검증 오류는 ValueError로 통일한다.
         if isinstance(raw_id, int):
             destination_id = raw_id
         elif isinstance(raw_id, str) and raw_id.strip().isdigit():
@@ -100,7 +105,7 @@ def _normalize_group_conditions(raw_conditions: Any) -> dict[str, Any]:
     if raw_conditions is None:
         raw_conditions = {'logic': 'OR', 'groups': []}
     if not isinstance(raw_conditions, dict) or not isinstance(raw_conditions.get('groups', []), list):
-        raise ValueError('조건 그룹 형식이 올바르지 않습니다.')
+        raise ValueError('조건 그룹 형식이 올바르지 않습니다.')  # noqa: TRY004 - API 입력 검증 오류는 ValueError로 통일한다.
 
     group_logic = str(raw_conditions.get('logic') or 'OR').upper()
     groups = raw_conditions.get('groups') or []
@@ -113,7 +118,7 @@ def _normalize_group_conditions(raw_conditions: Any) -> dict[str, Any]:
     normalized_groups = []
     for group_data in groups:
         if not isinstance(group_data, dict):
-            raise ValueError('조건 그룹 형식이 올바르지 않습니다.')
+            raise ValueError('조건 그룹 형식이 올바르지 않습니다.')  # noqa: TRY004 - API 입력 검증 오류는 ValueError로 통일한다.
         group_logic_inner = str(group_data.get('logic') or 'AND').upper()
         group_conditions = group_data.get('conditions')
         if group_logic_inner not in ('AND', 'OR'):
@@ -127,7 +132,7 @@ def _normalize_group_conditions(raw_conditions: Any) -> dict[str, Any]:
         normalized_group = []
         for condition in group_conditions:
             if not isinstance(condition, dict):
-                raise ValueError('조건 형식이 올바르지 않습니다.')
+                raise ValueError('조건 형식이 올바르지 않습니다.')  # noqa: TRY004 - API 입력 검증 오류는 ValueError로 통일한다.
             field = condition.get('field')
             operator = condition.get('operator')
             if not isinstance(field, str) or field not in ConditionEvaluator.SUPPORTED_FIELDS:
@@ -136,8 +141,14 @@ def _normalize_group_conditions(raw_conditions: Any) -> dict[str, Any]:
                 raise ValueError('지원하지 않는 조건 연산자입니다.')
             value = '' if condition.get('value') is None else str(condition.get('value'))
             value = value[:2048]
+            if operator in ('contains', 'not_contains') and not value:
+                raise ValueError(
+                    f'{operator} 조건에는 비어 있지 않은 값을 입력하세요.'
+                )
             if operator == 'regex':
-                if len(value) > 256 or re.search(r'\([^)]*[+*{][^)]*\)[+*{]', value):
+                if not value.strip():
+                    raise ValueError('정규식 조건에는 비어 있지 않은 패턴을 입력하세요.')
+                if not is_safe_regex_pattern(value):
                     raise ValueError('정규식이 너무 길거나 위험한 중첩 반복 패턴을 포함합니다.')
                 try:
                     re.compile(value)
@@ -166,9 +177,12 @@ class DispatchSettingsHandlerMixin:
         try:
             payload = parse_json_object(arg1, label='그룹 저장 데이터')
             conditions = _normalize_group_conditions(payload.get('conditions'))
+            enabled = parse_boolean(
+                payload.get('enabled'), label='그룹 활성화', default=True,
+            )
             raw_group_id = payload.get('id')
             if isinstance(raw_group_id, bool):
-                raise ValueError('배포 그룹 ID가 올바르지 않습니다.')
+                raise ValueError('배포 그룹 ID가 올바르지 않습니다.')  # noqa: TRY004 - API 입력 검증 오류는 ValueError로 통일한다.
             if raw_group_id in (None, ''):
                 group_id = None
             else:
@@ -203,9 +217,10 @@ class DispatchSettingsHandlerMixin:
                 return {'ret': 'warning', 'msg': '그룹 이름을 입력하세요.'}
 
             try:
-                destination_ids = [int(item) for item in payload.get('destination_ids', [])]
-                if len(destination_ids) > 100 or len(destination_ids) != len(set(destination_ids)):
-                    raise ValueError
+                destination_ids = parse_positive_integer_id_list(
+                    payload.get('destination_ids'),
+                    label='실행 동작 ID 목록', limit=100,
+                )
                 raw_destination_orders = payload.get('destination_orders')
                 destination_orders = (
                     _normalize_destination_order_entries(raw_destination_orders)
@@ -224,7 +239,7 @@ class DispatchSettingsHandlerMixin:
 
             group_item.name = name
             group_item.description = str(payload.get('description') or '')[:500]
-            group_item.enabled = bool(payload.get('enabled', True))
+            group_item.enabled = enabled
             group_item.conditions = conditions
             group_item.updated_time = datetime.now()
             if group_item.id is None:
@@ -251,8 +266,11 @@ class DispatchSettingsHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """Destination 그룹의 활성화 상태를 전환한다."""
+        group_id = parse_integer(arg1)
+        if group_id is None or group_id <= 0:
+            return {'ret': 'warning', 'msg': '배포 그룹 ID가 올바르지 않습니다.'}
         with F.app.app_context():
-            group_item = ModelFPDispatchGroup.get_by_id(int(arg1))
+            group_item = ModelFPDispatchGroup.get_by_id(group_id)
             if group_item is None:
                 return {'ret': 'warning', 'msg': '배포 그룹을 찾을 수 없습니다.'}
             group_item.enabled = not bool(group_item.enabled)
@@ -535,6 +553,9 @@ class DispatchSettingsHandlerMixin:
         """서버 프로필 참조와 그룹별 실행 정책을 실행 동작에 저장한다."""
         try:
             payload = parse_json_object(arg1, label='실행 동작 저장 데이터')
+            enabled = parse_boolean(
+                payload.get('enabled'), label='실행 동작 활성화', default=True,
+            )
         except ValueError as exc:
             return {'ret': 'warning', 'msg': str(exc)}
         try:
@@ -639,7 +660,7 @@ class DispatchSettingsHandlerMixin:
                     'msg': '그룹당 실행 동작은 최대 100개까지 등록할 수 있습니다.',
                 }
 
-            destination.enabled = bool(payload.get('enabled', True))
+            destination.enabled = enabled
             destination.group_id = group_id
             destination.profile_id = profile_id
             destination.operation = operation
@@ -681,8 +702,13 @@ class DispatchSettingsHandlerMixin:
         except ValueError as exc:
             return {'ret': 'warning', 'msg': str(exc)}
         try:
-            group_id = int(payload.get('group_id'))
-            destination_ids = [int(item) for item in payload.get('ids', [])]
+            group_id = parse_integer(payload.get('group_id'))
+            destination_ids = parse_positive_integer_id_list(
+                payload.get('ids'), label='실행 계획 순서 목록',
+                limit=100,
+            )
+            if group_id is None or group_id <= 0:
+                raise ValueError
         except (TypeError, ValueError, OverflowError):
             return {'ret': 'warning', 'msg': '실행 계획 순서 데이터가 올바르지 않습니다.'}
         if len(destination_ids) > 100 or len(destination_ids) != len(set(destination_ids)):
@@ -706,8 +732,11 @@ class DispatchSettingsHandlerMixin:
         arg1: Any = None, arg2: Any = None, arg3: Any = None,
     ) -> dict[str, Any] | None:
         """실행 동작의 활성화 상태를 전환한다."""
+        destination_id = parse_integer(arg1)
+        if destination_id is None or destination_id <= 0:
+            return {'ret': 'warning', 'msg': '실행 동작 ID가 올바르지 않습니다.'}
         with F.app.app_context():
-            wh = ModelFPDestination.get_by_id(int(arg1))
+            wh = ModelFPDestination.get_by_id(destination_id)
             if wh is None:
                 return {'ret': 'warning', 'msg': '실행 동작을 찾을 수 없습니다.'}
             wh.enabled = not bool(wh.enabled)

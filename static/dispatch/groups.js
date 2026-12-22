@@ -2,22 +2,16 @@
 // 배포 그룹 및 실행 계획 렌더링
 // -----------------------------------------------------------------------------
 function get_preset_label(presetKey) {
-  var option = get_preset_option(presetKey);
-  return option ? option.label : presetKey;
-}
-
-function get_preset_option(presetKey) {
-  return preset_options_cache.find(function(item) {
-    return item.preset_key === presetKey;
-  });
+  var option = DispatchDestinations.getOptions(presetKey);
+  return option.label || presetKey;
 }
 
 function get_destination_operation_label(presetKey, operationValue) {
-  var option = get_preset_option(presetKey);
-  if (!option || !Array.isArray(option.operations) || !option.operations.length) {
+  var operations = DispatchDestinations.getOptions(presetKey).operations || [];
+  if (!Array.isArray(operations) || !operations.length) {
     return '';
   }
-  var operation = option.operations.find(function(item) {
+  var operation = operations.find(function(item) {
     return item.value === operationValue;
   });
   return operation ? operation.label : (operationValue || '');
@@ -290,6 +284,8 @@ $('body').on('click', '.cond-group-del-btn', function(){ $(this).closest('.condi
 $('body').on('click', '.cond-del-btn', function(){ $(this).closest('.cond-row').remove(); });
 
 $('#save_group_btn').on('click', function(){
+  var button = $(this);
+  if (button.data('dispatchSubmitPending')) return;
   if ($('#destinationEditor').is(':visible')) {
     notify('열려 있는 실행 동작 설정을 먼저 저장하거나 닫으세요.', 'warning');
     return;
@@ -313,23 +309,33 @@ $('#save_group_btn').on('click', function(){
         : null;
     }).get().filter(function(item){ return item !== null; })
   };
-  globalSendCommandPage('group_save', JSON.stringify(payload), null, null, function(ret){
-    if (ret.ret === 'success') {
+  if (!dispatch_begin_submit(button)) return;
+  window.DispatchHistory.request('group_save', [JSON.stringify(payload)], {
+    success: function(ret) {
+      if (ret.ret !== 'success') {
+        dispatch_end_submit(button);
+        return;
+      }
       current_group_id = ret.id;
       $('#gr_id').val(ret.id);
-      save_pending_draft_destinations(function(saved){
-        load_destinations(function(){
+      save_pending_draft_destinations(function(saved) {
+        dispatch_end_submit(button);
+        load_destinations(function() {
           if (saved) {
             draft_destinations = [];
             $('#groupModal').modal('hide');
           } else {
-            var groupItem = groups_cache.find(function(item){
+            var groupItem = groups_cache.find(function(item) {
               return String(item.id) === String(current_group_id);
             });
             render_execution_plan(groupItem || {destinations: []});
           }
         });
       });
+    },
+    error: function() {
+      dispatch_notify_request_error('배포 그룹 저장 요청에 실패했습니다.');
+      dispatch_end_submit(button);
     }
   });
 });

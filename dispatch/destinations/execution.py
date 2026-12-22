@@ -7,20 +7,20 @@ from typing import Any
 
 import requests
 
-from .request import prepare_step_request
 from ..config.template import TemplateRenderer
-from ..utils import truncate_text
 from ..transport.http import (
-    extract_retry_after_details,
-    parse_float,
-    read_response_limited,
     extract_remaining_reset_after,
+    extract_retry_after_details,
     format_dispatch_error,
     mask_sensitive_headers,
     mask_sensitive_text,
     mask_sensitive_url,
+    parse_float,
+    read_response_limited,
     send_http_request,
 )
+from ..utils import format_dispatch_log_context, truncate_text
+from .request import prepare_step_request
 
 logger = logging.getLogger(__name__)
 
@@ -191,10 +191,21 @@ def execute_http_request(
             }
 
             if 200 <= response.status_code < 300:
-                log_data['status'] = 'SUCCESS'
-                reset_after = extract_remaining_reset_after(response)
-                if reset_after > 0:
-                    log_data['reset_after'] = reset_after
+                if response_json.get('success') is False:
+                    detail = next((
+                        str(response_json[key]).strip()
+                        for key in ('message', 'error', 'detail')
+                        if response_json.get(key) not in (None, '')
+                    ), '응답 본문에서 success=false를 반환했습니다.')
+                    log_data['status'] = 'FAIL'
+                    log_data['error_message'] = format_dispatch_error(
+                        'FAIL', detail, status_code=response.status_code,
+                    )
+                else:
+                    log_data['status'] = 'SUCCESS'
+                    reset_after = extract_remaining_reset_after(response)
+                    if reset_after > 0:
+                        log_data['reset_after'] = reset_after
             else:
                 log_data['status'] = 'FAIL'
                 log_data['error_message'] = format_dispatch_error(
@@ -203,7 +214,8 @@ def execute_http_request(
                 if response.status_code in (429, 503):
                     log_data['rate_limited'] = True
                     logger.debug(
-                        'Dispatch rate-limit response: status=%s scope=%s headers=%s',
+                        'Dispatch rate-limit response: %s status=%s scope=%s headers=%s',
+                        format_dispatch_log_context(destination_dict),
                         response.status_code,
                         headers.get('x-ratelimit-scope') or 'unknown',
                         mask_sensitive_headers(response_headers),
@@ -213,7 +225,8 @@ def execute_http_request(
                     )
                     log_data['retry_after'] = retry_after
                     logger.debug(
-                        'Dispatch response retry delay extracted: source=%s wait=%.3fs candidates=%s',
+                        'Dispatch response retry delay extracted: %s source=%s wait=%.3fs candidates=%s',
+                        format_dispatch_log_context(destination_dict),
                         retry_source, retry_after, retry_candidates,
                     )
         finally:

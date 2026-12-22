@@ -5,12 +5,12 @@ from typing import Any
 from sqlalchemy import and_, func, literal, or_
 from sqlalchemy.orm import aliased
 
+from ..domain.status import NON_FAILURE_ACTION_STATUSES
 from .models import (
     ModelFPDestination,
     ModelFPDispatchJob,
     ModelFPDispatchLog,
 )
-from ..domain.status import NON_FAILURE_ACTION_STATUSES
 
 
 def _json_array_contains_id(

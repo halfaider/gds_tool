@@ -5,26 +5,27 @@ import time
 from typing import Any
 from urllib.parse import quote
 
-from ..base import BaseDispatcher
 from ....setup import P
-from ...domain.metadata import normalize_event_metadata
-from ...domain.paths import get_path_module, resolve_is_folder
 from ...config.destination import get_destination_connection
 from ...config.template import validate_dispatch_path
-from .config import PlexConfig
-from ..request import prepare_step_request
+from ...domain.metadata import normalize_event_metadata
+from ...domain.paths import get_path_module, resolve_is_folder
 from ...transport.http import (
     get_header_value,
     join_url,
     mask_sensitive_headers,
     request_json,
 )
+from ...utils import format_dispatch_log_context
+from ..base import BaseDispatcher
 from ..execution_log import (
     get_event_context,
     make_failure_log,
     make_request_log,
     update_request_log,
 )
+from ..request import prepare_step_request
+from .config import PlexConfig
 from .metadata_cache import get_plex_metadata_cache
 from .metadata_resolver import (
     PlexAPIError,
@@ -34,7 +35,6 @@ from .metadata_resolver import (
     find_library_section,
     is_metadata_refresh_event,
 )
-
 
 KNOWN_FILE_EXTENSIONS = frozenset({
     # Video
@@ -352,8 +352,8 @@ class PlexDispatcher(BaseDispatcher):
                 )
                 if is_folder is None:
                     P.logger.warning(
-                        '파일/폴더 여부 판단 불가: path="%s"',
-                        local_path,
+                        '파일/폴더 여부 판단 불가: %s path="%s"',
+                        format_dispatch_log_context(destination), local_path,
                     )
             scan_path = (
                 ''

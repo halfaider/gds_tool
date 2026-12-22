@@ -3,8 +3,8 @@
 import json
 from typing import Any
 
-from ..destinations.config import get_destination_config
 from ..config.template import TemplateRenderer
+from ..destinations.config import get_destination_config
 from ..utils import strip_wrapping_quotes
 
 
@@ -94,7 +94,7 @@ def prepare_step_request(
     if server_config is None:
         server_config = {}
     if not isinstance(server_config, dict):
-        raise ValueError('Destination 설정 형식이 올바르지 않습니다.')
+        raise ValueError('Destination 설정 형식이 올바르지 않습니다.')  # noqa: TRY004 - 설정 검증 오류는 ValueError로 통일한다.
 
     request_settings = destination_config.normalize_request_settings(
         server_config.get('request_settings'),

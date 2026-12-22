@@ -12,6 +12,8 @@
     items: [],
     selectedEventIds: {},
     bulkRetryInProgress: false,
+    retryInProgress: {},
+    retryRequestIds: {},
     liveRefreshEnabled: true,
     listRequestId: 0,
     listRequestInProgress: false,

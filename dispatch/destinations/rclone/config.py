@@ -1,11 +1,10 @@
 """Rclone Destination 전용 연결 및 경로 설정을 정규화한다."""
 
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
-from ..base_config import BaseDestinationConfig
 from ...config.url import validate_destination_url
-
+from ..base_config import BaseDestinationConfig
 
 RCLONE_REQUEST_FIELDS = frozenset({
     'headers_template',
@@ -28,8 +27,7 @@ class RcloneConfig(BaseDestinationConfig):
     default_operation = 'refresh'
     uses_http_templates = False
     supports_path_rules = True
-    supports_buffering = True
-    request_steps = {
+    request_steps: ClassVar[dict[str, frozenset[str]]] = {
         'refresh': RCLONE_REQUEST_FIELDS,
         'forget': RCLONE_REQUEST_FIELDS,
     }

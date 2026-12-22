@@ -212,7 +212,11 @@ class ModelFPItem(ModelBase):
             return 0, 0
 
     @classmethod
-    def cleanup_dispatch_history_for_missing_event(cls, event_id: int) -> bool:
+    def cleanup_dispatch_history_for_missing_event(
+        cls,
+        event_id: int,
+        raise_errors: bool = False,
+    ) -> bool:
         """원본 이벤트가 없는 경우 실행 중인 작업을 제외하고 연결 이력을 정리한다."""
         try:
             event_id = int(event_id)
@@ -257,6 +261,8 @@ class ModelFPItem(ModelBase):
             cls.P.logger.exception(
                 '고아 Dispatch 이력 정리 실패: fp_item_id=%s', event_id,
             )
+            if raise_errors:
+                raise
             return False
 
     @classmethod

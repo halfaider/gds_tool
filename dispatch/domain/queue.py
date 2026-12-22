@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+DISPATCH_LEASE_SECONDS = 300
+
 
 @dataclass(frozen=True)
 class DispatchQueuePolicy:
@@ -12,4 +14,4 @@ class DispatchQueuePolicy:
     max_batch_size: int | None = None
 
 
-__all__ = ['DispatchQueuePolicy']
+__all__ = ['DISPATCH_LEASE_SECONDS', 'DispatchQueuePolicy']
