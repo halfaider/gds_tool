@@ -67,10 +67,13 @@ def _create_migration_backup(
         dir=db_path.parent,
     )
     temporary_path = Path(temporary_name)
-    os.fchmod(descriptor, _MIGRATION_BACKUP_MODE)
-    os.close(descriptor)
-
     try:
+        try:
+            if hasattr(os, 'fchmod'):
+                os.fchmod(descriptor, _MIGRATION_BACKUP_MODE)
+        finally:
+            os.close(descriptor)
+
         backup = sqlite3.connect(temporary_path)
         snapshot = sqlite3.connect(db_path, timeout=30)
         try:
@@ -86,7 +89,7 @@ def _create_migration_backup(
             snapshot.close()
             backup.close()
 
-        with temporary_path.open('rb') as backup_file:
+        with temporary_path.open('r+b') as backup_file:
             os.fsync(backup_file.fileno())
 
         for existing_path in sorted(
@@ -114,7 +117,8 @@ def _create_migration_backup(
                 existing_integrity == ('ok',)
                 and existing_digest == digest
             ):
-                os.chmod(existing_path, _MIGRATION_BACKUP_MODE)
+                if hasattr(os, 'fchmod'):
+                    os.chmod(existing_path, _MIGRATION_BACKUP_MODE)
                 return existing_path, False
 
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
@@ -122,11 +126,14 @@ def _create_migration_backup(
             f'{db_path.stem}.{backup_prefix}_{timestamp}.bak'
         )
         os.replace(temporary_path, backup_path)
-        directory_fd = os.open(db_path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        if hasattr(os, 'O_DIRECTORY'):
+            directory_fd = os.open(
+                db_path.parent, os.O_RDONLY | os.O_DIRECTORY,
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -134,7 +141,10 @@ def _create_migration_backup(
 
 
 def secure_fp_migration_backups(db_file: str | Path) -> list[Path]:
-    """기존 마이그레이션 백업의 접근 권한을 소유자 전용으로 제한한다."""
+    """기존 마이그레이션 백업의 POSIX 파일 모드를 소유자 전용으로 제한한다."""
+    if not hasattr(os, 'fchmod'):
+        return []
+
     db_path = Path(db_file)
     secured_backups = []
 
@@ -181,7 +191,7 @@ def cleanup_fp_migration_backups(db_file: str | Path) -> list[Path]:
             backup_path.unlink()
             removed_backups.append(backup_path)
 
-        if regular_backups:
+        if regular_backups and hasattr(os, 'fchmod'):
             os.chmod(regular_backups[-1], _MIGRATION_BACKUP_MODE)
 
     return removed_backups

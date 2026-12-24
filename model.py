@@ -150,14 +150,16 @@ class ModelFPItem(ModelBase):
         return job_table, log_table
 
     @classmethod
-    def _delete_dispatch_history(cls, event_ids: Any) -> tuple[int, int]:
-        """이벤트 ID 서브쿼리에 연결된 Dispatch 로그와 작업을 함께 삭제한다."""
+    def _delete_dispatch_history(
+        cls, connection: Any, event_ids: Any,
+    ) -> tuple[int, int]:
+        """동일한 DB 연결에서 이벤트 ID에 연결된 Dispatch 로그와 작업을 삭제한다."""
         job_table, log_table = cls._get_dispatch_history_tables()
         event_id_select = select(event_ids.c.id)
-        deleted_logs = db.session.execute(
+        deleted_logs = connection.execute(
             delete(log_table).where(log_table.c.fp_item_id.in_(event_id_select))
         ).rowcount or 0
-        deleted_jobs = db.session.execute(
+        deleted_jobs = connection.execute(
             delete(job_table).where(job_table.c.fp_item_id.in_(event_id_select))
         ).rowcount or 0
         return deleted_jobs, deleted_logs
@@ -167,12 +169,12 @@ class ModelFPItem(ModelBase):
         """원본 이벤트가 이미 사라진 과거 Dispatch 이력을 정리한다."""
         try:
             with F.app.app_context():
-                begin_write_transaction(db.session, cls)
+                connection = begin_write_transaction(db.session, cls)
                 job_table, log_table = cls._get_dispatch_history_tables()
-                job_item_exists = db.session.query(cls.id).filter(
+                job_item_exists = select(cls.id).where(
                     cls.id == job_table.c.fp_item_id
                 ).exists()
-                log_item_exists = db.session.query(cls.id).filter(
+                log_item_exists = select(cls.id).where(
                     cls.id == log_table.c.fp_item_id
                 ).exists()
                 orphan_job_ids = select(
@@ -197,10 +199,10 @@ class ModelFPItem(ModelBase):
                 cleanup_ids = select(orphan_ids.c.event_id).where(
                     ~orphan_ids.c.event_id.in_(running_ids)
                 )
-                deleted_logs = db.session.execute(
+                deleted_logs = connection.execute(
                     delete(log_table).where(log_table.c.fp_item_id.in_(cleanup_ids))
                 ).rowcount or 0
-                deleted_jobs = db.session.execute(
+                deleted_jobs = connection.execute(
                     delete(job_table).where(job_table.c.fp_item_id.in_(cleanup_ids))
                 ).rowcount or 0
                 db.session.commit()
@@ -221,20 +223,24 @@ class ModelFPItem(ModelBase):
         try:
             event_id = int(event_id)
             with F.app.app_context():
-                begin_write_transaction(db.session, cls)
-                if db.session.query(cls.id).filter(cls.id == event_id).first():
+                connection = begin_write_transaction(db.session, cls)
+                if connection.execute(
+                    select(cls.id).where(cls.id == event_id)
+                ).first():
                     db.session.rollback()
                     return False
 
                 job_table, log_table = cls._get_dispatch_history_tables()
                 now = datetime.now()
-                active_job = db.session.query(job_table.c.id).filter(
-                    job_table.c.fp_item_id == event_id,
-                    job_table.c.status == 'RUNNING',
-                    job_table.c.lease_until > now,
+                active_job = connection.execute(
+                    select(job_table.c.id).where(
+                        job_table.c.fp_item_id == event_id,
+                        job_table.c.status == 'RUNNING',
+                        job_table.c.lease_until > now,
+                    )
                 ).first()
                 if active_job:
-                    db.session.execute(
+                    connection.execute(
                         delete(job_table).where(
                             job_table.c.fp_item_id == event_id,
                             or_(
@@ -247,10 +253,10 @@ class ModelFPItem(ModelBase):
                     db.session.commit()
                     return False
 
-                db.session.execute(
+                connection.execute(
                     delete(log_table).where(log_table.c.fp_item_id == event_id)
                 )
-                db.session.execute(
+                connection.execute(
                     delete(job_table).where(job_table.c.fp_item_id == event_id)
                 )
                 db.session.commit()
@@ -399,7 +405,7 @@ class ModelFPItem(ModelBase):
                 query.order_by(cls.id).with_for_update().all()
 
                 job_table, _ = cls._get_dispatch_history_tables()
-                running_ids = db.session.query(job_table.c.fp_item_id).filter(
+                running_ids = select(job_table.c.fp_item_id).where(
                     job_table.c.fp_item_id.isnot(None),
                     job_table.c.status == 'RUNNING',
                 )
@@ -418,9 +424,9 @@ class ModelFPItem(ModelBase):
 
                 if deleted_count:
                     deleted_jobs, deleted_logs = cls._delete_dispatch_history(
-                        event_ids,
+                        connection, event_ids,
                     )
-                    db.session.execute(
+                    connection.execute(
                         delete(cls.__table__).where(
                             cls.__table__.c.id.in_(select(event_ids.c.id))
                         )
